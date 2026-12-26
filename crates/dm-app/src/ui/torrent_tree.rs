@@ -35,7 +35,7 @@ pub fn render_torrent_picker(
     let st_none = state.clone();
     let st_list = state.clone();
     let st_cancel = state.clone();
-    let st_dl = state;
+    let st_dl = state.clone();
 
     let lp = p.clone();
     let list_el = uniform_list(

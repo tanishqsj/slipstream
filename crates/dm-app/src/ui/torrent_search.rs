@@ -5,7 +5,7 @@
 use dm_core::{TorrentCategory, TorrentSearchResult, TorrentSort, format_bytes};
 use gpui::{
     AnyElement, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px, uniform_list,
+    Styled, div, px, uniform_list,
 };
 use rf_ui::{Icon, IconName};
 
