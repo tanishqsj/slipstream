@@ -24,6 +24,7 @@ dm-bridge.workspace = true
 
 gpui.workspace = true
 gpui_platform.workspace = true
+rf-ui.workspace = true
 raw-window-handle.workspace = true
 
 tokio.workspace = true

@@ -341,3 +341,62 @@ pub struct HotSwapRequest {
     pub cookies: Option<String>,
     pub referer: Option<String>,
 }
+
+/// Persistent user customization settings (IDM-style Options dialog + `rustyfiles` integration).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    // General & Connections
+    pub default_download_dir: PathBuf,
+    pub max_connections_per_server: u32,
+    pub max_concurrent_downloads: u32,
+    pub user_agent: String,
+    pub speed_limit_bps: u64,
+    // Behavior
+    pub block_sleep: bool,
+    pub toast_notifications: bool,
+    pub start_with_windows: bool,
+    pub default_shrink_in_place: bool,
+    pub default_verify_sha256: bool,
+    // Interface / IDM Customization
+    pub show_menu_bar: bool,
+    pub show_toolbar: bool,
+    pub show_sidebar: bool,
+    pub show_status_bar: bool,
+    pub compact_rows: bool,
+    pub col_size: bool,
+    pub col_speed: bool,
+    pub col_eta: bool,
+    pub col_source: bool,
+    // Appearance overrides (None = follow rustyfiles look.json / system)
+    pub theme_override: Option<crate::look::ThemeMode>,
+    pub material_override: Option<crate::look::WindowMaterial>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            default_download_dir: PathBuf::new(),
+            max_connections_per_server: 16,
+            max_concurrent_downloads: 5,
+            user_agent: String::new(),
+            speed_limit_bps: 0,
+            block_sleep: true,
+            toast_notifications: true,
+            start_with_windows: false,
+            default_shrink_in_place: true,
+            default_verify_sha256: false,
+            show_menu_bar: true,
+            show_toolbar: true,
+            show_sidebar: true,
+            show_status_bar: true,
+            compact_rows: false,
+            col_size: true,
+            col_speed: true,
+            col_eta: true,
+            col_source: true,
+            theme_override: None,
+            material_override: None,
+        }
+    }
+}

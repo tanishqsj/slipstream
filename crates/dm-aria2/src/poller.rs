@@ -36,6 +36,7 @@ pub enum PollerCommand {
     HotSwapped { id: String, new_url: String, new_gid: String },
     UpdatePostProcess { id: String, opts: PostProcessOptions },
     SetSpeedLimit(SpeedLimit),
+    SetBlockSleep(bool),
 }
 
 pub struct PollerHandle {
@@ -83,6 +84,7 @@ pub fn spawn_poller(
         let mut global_history = SpeedRingBuffer::new();
         let mut speed_limit = initial_limit;
         let mut sleep_lock = SleepLock::new();
+        let mut block_sleep = true;
         let mut tick = 0u64;
         let mut drives = list_drives();
         let mut version = "unknown".to_string();
@@ -130,6 +132,9 @@ pub fn spawn_poller(
                     }
                     PollerCommand::SetSpeedLimit(limit) => {
                         speed_limit = limit;
+                    }
+                    PollerCommand::SetBlockSleep(enabled) => {
+                        block_sleep = enabled;
                     }
                 }
             }
@@ -217,7 +222,7 @@ pub fn spawn_poller(
                 .sum();
             let any_active = items.iter().any(|i| i.status == DownloadStatus::Active);
 
-            sleep_lock.set_active(any_active);
+            sleep_lock.set_active(block_sleep && any_active);
             if any_active || aggregate_speed_bps > 0 {
                 global_history.push(aggregate_speed_bps);
             } else {

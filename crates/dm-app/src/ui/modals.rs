@@ -1,0 +1,796 @@
+//! Modals built with `rf-ui`'s real `InputState` text fields and Fluent pill toggles:
+//! - Command Palette / Quick Paste (`Ctrl+K`)
+//! - Add Download (`Ctrl+N`)
+//! - Hot-Swap Expired URL
+//! - 5-tab IDM-style **Options Dialog** (`General`, `Connection`, `Post-Process`, `Interface`, `Browser & rustyfiles`)
+//! - Keyboard Shortcuts & About Slipstream dialogs
+
+use dm_core::{ThemeMode, WindowMaterial, format_speed};
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, Entity, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
+    Styled, div, hsla, px,
+};
+use rf_ui::IconName;
+
+use crate::engine::EngineCommand;
+use crate::state::{ActiveModal, AppState, OptionsTab};
+use crate::theme::ThemePalette;
+use crate::ui::widgets::{
+    button, choice_chip, h_flex, key_chip, rf_input_row, switch_row, v_flex,
+};
+use crate::ui::{InputBundle, clipboard_text, clipboard_url};
+
+pub fn render_modal(
+    modal: &ActiveModal,
+    p: &ThemePalette,
+    s: dm_core::Strings,
+    state: Entity<AppState>,
+    inputs: InputBundle,
+    settings_snapshot: &dm_core::AppSettings,
+    linked_to_rustyfiles: bool,
+    config_dir_display: &str,
+) -> Vec<AnyElement> {
+    if matches!(modal, ActiveModal::None) {
+        return Vec::new();
+    }
+
+    let st_scrim = state.clone();
+    // Matches `rustyfiles`'s `rf-ui::tokens::dialog::VEIL`.
+    let scrim = div()
+        .id("modal-scrim")
+        .absolute()
+        .inset_0()
+        .bg(hsla(0.0, 0.0, 0.0, 0.35))
+        .on_click(move |_, _, cx| {
+            st_scrim.update(cx, |st, cx| {
+                st.modal = ActiveModal::None;
+                cx.notify();
+            });
+        })
+        .into_any_element();
+
+    let card = match modal {
+        ActiveModal::None => unreachable!(),
+        ActiveModal::CommandPalette { error } => {
+            render_palette(error.clone(), p, s, state, inputs)
+        }
+        ActiveModal::AddUrl {
+            shrink_in_place,
+            verify_sha256,
+            error,
+        } => render_add_url(*shrink_in_place, *verify_sha256, error.clone(), p, s, state, inputs),
+        ActiveModal::HotSwap { id, name, error } => {
+            render_hot_swap(id.clone(), name.clone(), error.clone(), p, s, state, inputs)
+        }
+        ActiveModal::Options { tab } => render_options(
+            *tab,
+            p,
+            state,
+            inputs,
+            settings_snapshot,
+            linked_to_rustyfiles,
+            config_dir_display,
+        ),
+        ActiveModal::Shortcuts => render_shortcuts(p, state),
+        ActiveModal::About => render_about(p, state, linked_to_rustyfiles),
+    };
+
+    vec![scrim, card]
+}
+
+fn section_label(text: &'static str, p: &ThemePalette) -> impl IntoElement {
+    div()
+        .text_size(px(p.px_scaled(10.5)))
+        .text_color(p.text_tertiary)
+        .child(text)
+}
+
+fn render_palette(
+    error: Option<String>,
+    p: &ThemePalette,
+    s: dm_core::Strings,
+    state: Entity<AppState>,
+    inputs: InputBundle,
+) -> AnyElement {
+    let i_paste = inputs.pal.clone();
+    let i_clear = inputs.pal.clone();
+    let st_go = state.clone();
+    let i_go = inputs.pal.clone();
+    let st_full = state.clone();
+    let i_full_src = inputs.pal.clone();
+    let i_full_dst = inputs.add_url.clone();
+    let i_full_bundle = inputs.clone();
+    let st_opt = state.clone();
+    let i_opt = inputs.clone();
+    let st_close = state;
+
+    v_flex()
+        .absolute()
+        .top(px(86.0))
+        .left(px(260.0))
+        .right(px(260.0))
+        .p(px(16.0))
+        .gap(px(10.0))
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(p.border)
+        .bg(p.card_bg)
+        .shadow_md()
+        .child(
+            h_flex()
+                .justify_between()
+                .child(div().text_size(px(p.px_scaled(14.0))).text_color(p.text).child(s.search_or_paste))
+                .child(key_chip("Esc", p)),
+        )
+        .child(rf_input_row(
+            "pal",
+            &inputs.pal,
+            p,
+            move |_, window, cx| {
+                let clip = clipboard_text(cx);
+                if !clip.is_empty() {
+                    i_paste.update(cx, |inp, cx| inp.set_value(clip, window, cx));
+                }
+            },
+            move |_, window, cx| {
+                i_clear.update(cx, |inp, cx| inp.set_value("", window, cx));
+            },
+        ))
+        .when(error.is_some(), |el| {
+            el.child(
+                div()
+                    .text_size(px(p.px_scaled(11.5)))
+                    .text_color(p.danger)
+                    .child(error.unwrap_or_default()),
+            )
+        })
+        .child(
+            h_flex()
+                .gap(px(6.0))
+                .child(button("pal-go", s.add_download, Some(IconName::Download), true, p, move |_, _, cx| {
+                    let val = i_go.read(cx).value().to_string();
+                    st_go.update(cx, |st, cx| {
+                        let trimmed = val.trim().to_string();
+                        if dm_core::is_supported_url(&trimmed) {
+                            st.submit_add_url(trimmed, String::new(), String::new(), st.settings.default_shrink_in_place, st.settings.default_verify_sha256);
+                        } else {
+                            st.modal = ActiveModal::CommandPalette {
+                                error: Some("Paste a full http://, https://, or magnet:? link.".into()),
+                            };
+                        }
+                        cx.notify();
+                    });
+                }))
+                .child(button("pal-full", "Full Options…", Some(IconName::Plus), false, p, move |_, window, cx| {
+                    let existing = i_full_src.read(cx).value().to_string();
+                    let clip = clipboard_url(cx);
+                    let target = if dm_core::is_supported_url(&existing) { existing } else { clip };
+                    if !target.is_empty() {
+                        i_full_dst.update(cx, |inp, cx| inp.set_value(target, window, cx));
+                    }
+                    st_full.update(cx, |st, cx| {
+                        st.open_add_modal(String::new());
+                        cx.notify();
+                    });
+                    i_full_bundle.focus_add_url(window, cx);
+                }))
+                .child(button("pal-opts", "Options…", Some(IconName::Settings), false, p, move |_, window, cx| {
+                    st_opt.update(cx, |st, cx| {
+                        i_opt.sync_from_settings(&st.settings, window, cx);
+                        st.open_options(OptionsTab::General);
+                        cx.notify();
+                    });
+                }))
+                .child(button("pal-cancel", s.cancel, None, false, p, move |_, _, cx| {
+                    st_close.update(cx, |st, cx| {
+                        st.modal = ActiveModal::None;
+                        cx.notify();
+                    });
+                })),
+        )
+        .into_any_element()
+}
+
+fn render_add_url(
+    shrink_in_place: bool,
+    verify_sha256: bool,
+    error: Option<String>,
+    p: &ThemePalette,
+    s: dm_core::Strings,
+    state: Entity<AppState>,
+    inputs: InputBundle,
+) -> AnyElement {
+    let i_url_p = inputs.add_url.clone();
+    let i_url_c = inputs.add_url.clone();
+    let i_name_p = inputs.add_name.clone();
+    let i_name_c = inputs.add_name.clone();
+    let i_sha_p = inputs.add_sha.clone();
+    let i_sha_c = inputs.add_sha.clone();
+
+    let st_chk_s = state.clone();
+    let st_chk_v = state.clone();
+    let st_ok = state.clone();
+    let i_ok = inputs.clone();
+    let st_cancel = state;
+
+    v_flex()
+        .absolute()
+        .top(px(80.0))
+        .left(px(250.0))
+        .right(px(250.0))
+        .p(px(18.0))
+        .gap(px(10.0))
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(p.border)
+        .bg(p.card_bg)
+        .shadow_md()
+        .child(div().text_size(px(p.px_scaled(15.0))).text_color(p.text).child(s.add_download))
+        .child(section_label("DOWNLOAD URL (HTTP / HTTPS / MAGNET)", p))
+        .child(rf_input_row(
+            "add-url",
+            &inputs.add_url,
+            p,
+            move |_, window, cx| {
+                let clip = clipboard_text(cx);
+                if !clip.is_empty() {
+                    i_url_p.update(cx, |inp, cx| inp.set_value(clip, window, cx));
+                }
+            },
+            move |_, window, cx| {
+                i_url_c.update(cx, |inp, cx| inp.set_value("", window, cx));
+            },
+        ))
+        .child(section_label("SAVE AS FILENAME (OPTIONAL)", p))
+        .child(rf_input_row(
+            "add-name",
+            &inputs.add_name,
+            p,
+            move |_, window, cx| {
+                let clip = clipboard_text(cx);
+                if !clip.is_empty() {
+                    i_name_p.update(cx, |inp, cx| inp.set_value(clip, window, cx));
+                }
+            },
+            move |_, window, cx| {
+                i_name_c.update(cx, |inp, cx| inp.set_value("", window, cx));
+            },
+        ))
+        .child(switch_row(
+            "add-sw-shrink",
+            s.shrink_in_place,
+            Some("Extract ZIP archives in place without needing 2× free disk space"),
+            shrink_in_place,
+            p,
+            move |_, _, cx| {
+                st_chk_s.update(cx, |st, cx| {
+                    if let ActiveModal::AddUrl { shrink_in_place, .. } = &mut st.modal {
+                        *shrink_in_place = !*shrink_in_place;
+                    }
+                    cx.notify();
+                });
+            },
+        ))
+        .child(switch_row(
+            "add-sw-sha",
+            s.verify_sha256,
+            Some("Verify file digest after completion"),
+            verify_sha256,
+            p,
+            move |_, _, cx| {
+                st_chk_v.update(cx, |st, cx| {
+                    if let ActiveModal::AddUrl { verify_sha256, .. } = &mut st.modal {
+                        *verify_sha256 = !*verify_sha256;
+                    }
+                    cx.notify();
+                });
+            },
+        ))
+        .when(verify_sha256, |el| {
+            el.child(section_label("EXPECTED SHA-256 HEX", p)).child(rf_input_row(
+                "add-sha",
+                &inputs.add_sha,
+                p,
+                move |_, window, cx| {
+                    let clip = clipboard_text(cx);
+                    if !clip.is_empty() {
+                        i_sha_p.update(cx, |inp, cx| inp.set_value(clip, window, cx));
+                    }
+                },
+                move |_, window, cx| {
+                    i_sha_c.update(cx, |inp, cx| inp.set_value("", window, cx));
+                },
+            ))
+        })
+        .when(error.is_some(), |el| {
+            el.child(
+                div()
+                    .text_size(px(p.px_scaled(11.5)))
+                    .text_color(p.danger)
+                    .child(error.unwrap_or_default()),
+            )
+        })
+        .child(
+            h_flex()
+                .justify_end()
+                .gap(px(8.0))
+                .child(button("add-cancel", s.cancel, None, false, p, move |_, _, cx| {
+                    st_cancel.update(cx, |st, cx| {
+                        st.modal = ActiveModal::None;
+                        cx.notify();
+                    });
+                }))
+                .child(button("add-ok", s.add_download, Some(IconName::Download), true, p, move |_, window, cx| {
+                    let url = i_ok.add_url.read(cx).value().to_string();
+                    let name = i_ok.add_name.read(cx).value().to_string();
+                    let sha = i_ok.add_sha.read(cx).value().to_string();
+                    let ok = {
+                        let mut res = false;
+                        st_ok.update(cx, |st, cx| {
+                            let (sip, vsha) = match st.modal {
+                                ActiveModal::AddUrl { shrink_in_place, verify_sha256, .. } => (shrink_in_place, verify_sha256),
+                                _ => (false, false),
+                            };
+                            res = st.submit_add_url(url, name, sha, sip, vsha);
+                            cx.notify();
+                        });
+                        res
+                    };
+                    if ok {
+                        i_ok.add_url.update(cx, |inp, cx| inp.set_value("", window, cx));
+                        i_ok.add_name.update(cx, |inp, cx| inp.set_value("", window, cx));
+                        i_ok.add_sha.update(cx, |inp, cx| inp.set_value("", window, cx));
+                    }
+                })),
+        )
+        .into_any_element()
+}
+
+fn render_hot_swap(
+    id: String,
+    name: String,
+    error: Option<String>,
+    p: &ThemePalette,
+    s: dm_core::Strings,
+    state: Entity<AppState>,
+    inputs: InputBundle,
+) -> AnyElement {
+    let i_p = inputs.swap_url.clone();
+    let i_c = inputs.swap_url.clone();
+    let i_ok = inputs.swap_url.clone();
+    let st_ok = state.clone();
+    let st_cancel = state;
+
+    v_flex()
+        .absolute()
+        .top(px(110.0))
+        .left(px(250.0))
+        .right(px(250.0))
+        .p(px(18.0))
+        .gap(px(10.0))
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(p.border)
+        .bg(p.card_bg)
+        .shadow_md()
+        .child(div().text_size(px(p.px_scaled(14.5))).text_color(p.text).child(format!("{}: {name}", s.hot_swap_url)))
+        .child(div().text_size(px(p.px_scaled(12.0))).text_color(p.text_secondary).child("Enter a fresh signed CDN URL to resume from the exact byte stopped at."))
+        .child(rf_input_row(
+            "swap-url",
+            &inputs.swap_url,
+            p,
+            move |_, window, cx| {
+                let clip = clipboard_text(cx);
+                if !clip.is_empty() {
+                    i_p.update(cx, |inp, cx| inp.set_value(clip, window, cx));
+                }
+            },
+            move |_, window, cx| {
+                i_c.update(cx, |inp, cx| inp.set_value("", window, cx));
+            },
+        ))
+        .when(error.is_some(), |el| {
+            el.child(
+                div()
+                    .text_size(px(p.px_scaled(11.5)))
+                    .text_color(p.danger)
+                    .child(error.unwrap_or_default()),
+            )
+        })
+        .child(
+            h_flex()
+                .justify_end()
+                .gap(px(8.0))
+                .child(button("swap-cancel", s.cancel, None, false, p, move |_, _, cx| {
+                    st_cancel.update(cx, |st, cx| {
+                        st.modal = ActiveModal::None;
+                        cx.notify();
+                    });
+                }))
+                .child(button("swap-ok", s.hot_swap_url, Some(IconName::RotateCw), true, p, move |_, window, cx| {
+                    let fresh = i_ok.read(cx).value().to_string();
+                    let mut ok = false;
+                    st_ok.update(cx, |st, cx| {
+                        ok = st.submit_hot_swap(id.clone(), fresh);
+                        cx.notify();
+                    });
+                    if ok {
+                        i_ok.update(cx, |inp, cx| inp.set_value("", window, cx));
+                    }
+                })),
+        )
+        .into_any_element()
+}
+
+fn render_options(
+    tab: OptionsTab,
+    p: &ThemePalette,
+    state: Entity<AppState>,
+    inputs: InputBundle,
+    cfg: &dm_core::AppSettings,
+    linked: bool,
+    config_dir_display: &str,
+) -> AnyElement {
+    let tabs = [
+        (OptionsTab::General, "opt-tab-gen", "General"),
+        (OptionsTab::Connection, "opt-tab-conn", "Connection"),
+        (OptionsTab::PostProcess, "opt-tab-post", "File Types"),
+        (OptionsTab::Interface, "opt-tab-ui", "Interface"),
+        (OptionsTab::Integration, "opt-tab-int", "Browser & rustyfiles"),
+    ];
+
+    let mut tab_strip = h_flex().gap(px(6.0)).border_b_1().border_color(p.divider).pb(px(10.0));
+    for (t, id, label) in tabs {
+        let st_t = state.clone();
+        tab_strip = tab_strip.child(choice_chip(id, label, tab == t, p, move |_, _, cx| {
+            st_t.update(cx, |st, cx| {
+                st.modal = ActiveModal::Options { tab: t };
+                cx.notify();
+            });
+        }));
+    }
+
+    let body: AnyElement = match tab {
+        OptionsTab::General => {
+            let st_c = state.clone();
+            let st_k = state.clone();
+            let st_win = state.clone();
+            let st_toast = state.clone();
+            let st_sleep = state.clone();
+            let i_dir_p = inputs.opt_dir.clone();
+            let i_dir_c = inputs.opt_dir.clone();
+            v_flex()
+                .gap(px(10.0))
+                .child(section_label("DEFAULT DOWNLOAD FOLDER", p))
+                .child(rf_input_row(
+                    "opt-dir",
+                    &inputs.opt_dir,
+                    p,
+                    move |_, window, cx| {
+                        let clip = clipboard_text(cx);
+                        if !clip.is_empty() {
+                            i_dir_p.update(cx, |inp, cx| inp.set_value(clip, window, cx));
+                        }
+                    },
+                    move |_, window, cx| {
+                        i_dir_c.update(cx, |inp, cx| inp.set_value("", window, cx));
+                    },
+                ))
+                .child(section_label("MAX CONNECTIONS PER SERVER", p))
+                .child(h_flex().gap(px(6.0)).children([1u32, 4, 8, 12, 16].into_iter().map(|n| {
+                    let s = st_c.clone();
+                    choice_chip(format!("opt-cn-{n}"), format!("{n}"), cfg.max_connections_per_server == n, p, move |_, _, cx| {
+                        s.update(cx, |st, cx| {
+                            st.settings.max_connections_per_server = n;
+                            st.persist_settings();
+                            cx.notify();
+                        });
+                    })
+                })))
+                .child(section_label("MAX CONCURRENT DOWNLOADS", p))
+                .child(h_flex().gap(px(6.0)).children([1u32, 3, 5, 8, 10].into_iter().map(|n| {
+                    let s = st_k.clone();
+                    choice_chip(format!("opt-par-{n}"), format!("{n}"), cfg.max_concurrent_downloads == n, p, move |_, _, cx| {
+                        s.update(cx, |st, cx| {
+                            st.settings.max_concurrent_downloads = n;
+                            st.persist_settings();
+                            cx.notify();
+                        });
+                    })
+                })))
+                .child(switch_row("opt-sleep", "Block sleep while downloading", Some("SetThreadExecutionState active during transfers"), cfg.block_sleep, p, move |_, _, cx| {
+                    st_sleep.update(cx, |st, cx| {
+                        st.settings.block_sleep = !st.settings.block_sleep;
+                        st.persist_settings();
+                        cx.notify();
+                    });
+                }))
+                .child(switch_row("opt-toast", "Action Center notifications", Some("Notify when downloads finish or signed links expire"), cfg.toast_notifications, p, move |_, _, cx| {
+                    st_toast.update(cx, |st, cx| {
+                        st.settings.toast_notifications = !st.settings.toast_notifications;
+                        st.persist_settings();
+                        cx.notify();
+                    });
+                }))
+                .child(switch_row("opt-auto", "Start with Windows", Some("Off by default; removed cleanly by --uninstall"), cfg.start_with_windows, p, move |_, _, cx| {
+                    st_win.update(cx, |st, cx| {
+                        st.settings.start_with_windows = !st.settings.start_with_windows;
+                        st.persist_settings();
+                        cx.notify();
+                    });
+                }))
+                .into_any_element()
+        }
+        OptionsTab::Connection => {
+            let presets = [
+                (0u64, "Unlimited"),
+                (1_048_576, "1 MiB/s"),
+                (2 * 1_048_576, "2 MiB/s"),
+                (5 * 1_048_576, "5 MiB/s"),
+                (10 * 1_048_576, "10 MiB/s"),
+                (25 * 1_048_576, "25 MiB/s"),
+            ];
+            let i_ua_p = inputs.opt_ua.clone();
+            let i_ua_c = inputs.opt_ua.clone();
+            let cur_limit = if cfg.speed_limit_bps == 0 {
+                "Unlimited".to_string()
+            } else {
+                format_speed(cfg.speed_limit_bps)
+            };
+            v_flex()
+                .gap(px(10.0))
+                .child(section_label("SPEED LIMITER", p))
+                .child(div().text_size(px(12.0)).text_color(p.text_secondary).child(format!("Current limit: {cur_limit}")))
+                .child(h_flex().gap(px(6.0)).children(presets.into_iter().map(|(bps, label)| {
+                    let s = state.clone();
+                    choice_chip(format!("opt-lim-{bps}"), label, cfg.speed_limit_bps == bps, p, move |_, _, cx| {
+                        s.update(cx, |st, cx| {
+                            st.set_speed_limit_bps(bps);
+                            cx.notify();
+                        });
+                    })
+                })))
+                .child(section_label("CUSTOM USER-AGENT (OPTIONAL)", p))
+                .child(rf_input_row(
+                    "opt-ua",
+                    &inputs.opt_ua,
+                    p,
+                    move |_, window, cx| {
+                        let clip = clipboard_text(cx);
+                        if !clip.is_empty() {
+                            i_ua_p.update(cx, |inp, cx| inp.set_value(clip, window, cx));
+                        }
+                    },
+                    move |_, window, cx| {
+                        i_ua_c.update(cx, |inp, cx| inp.set_value("", window, cx));
+                    },
+                ))
+                .into_any_element()
+        }
+        OptionsTab::PostProcess => {
+            let s1 = state.clone();
+            let s2 = state.clone();
+            v_flex()
+                .gap(px(10.0))
+                .child(section_label("DEFAULT POST-DOWNLOAD ACTIONS", p))
+                .child(switch_row("opt-pp-shrink", "Auto shrink-in-place ZIP", Some("Default for newly added downloads"), cfg.default_shrink_in_place, p, move |_, _, cx| {
+                    s1.update(cx, |st, cx| {
+                        st.settings.default_shrink_in_place = !st.settings.default_shrink_in_place;
+                        st.persist_settings();
+                        cx.notify();
+                    });
+                }))
+                .child(switch_row("opt-pp-sha", "Auto verify SHA-256", Some("Enable digest verification field by default"), cfg.default_verify_sha256, p, move |_, _, cx| {
+                    s2.update(cx, |st, cx| {
+                        st.settings.default_verify_sha256 = !st.settings.default_verify_sha256;
+                        st.persist_settings();
+                        cx.notify();
+                    });
+                }))
+                .into_any_element()
+        }
+        OptionsTab::Interface => {
+            let s_mb = state.clone();
+            let s_tb = state.clone();
+            let s_sb = state.clone();
+            let s_st = state.clone();
+            let s_cp = state.clone();
+            let s_cs = state.clone();
+            let s_cv = state.clone();
+            let s_ce = state.clone();
+            let s_th = state.clone();
+            let s_mt = state.clone();
+            v_flex()
+                .gap(px(8.0))
+                .child(section_label("LAYOUT & BARS (IDM CUSTOMIZATION)", p))
+                .child(switch_row("opt-ui-mb", "Show Menu Bar", None, cfg.show_menu_bar, p, move |_, _, cx| {
+                    s_mb.update(cx, |st, cx| { st.settings.show_menu_bar = !st.settings.show_menu_bar; st.persist_settings(); cx.notify(); });
+                }))
+                .child(switch_row("opt-ui-tb", "Show Action Toolbar", None, cfg.show_toolbar, p, move |_, _, cx| {
+                    s_tb.update(cx, |st, cx| { st.settings.show_toolbar = !st.settings.show_toolbar; st.persist_settings(); cx.notify(); });
+                }))
+                .child(switch_row("opt-ui-sb", "Show Left Sidebar", None, cfg.show_sidebar, p, move |_, _, cx| {
+                    s_sb.update(cx, |st, cx| { st.settings.show_sidebar = !st.settings.show_sidebar; st.persist_settings(); cx.notify(); });
+                }))
+                .child(switch_row("opt-ui-st", "Show Status Bar", None, cfg.show_status_bar, p, move |_, _, cx| {
+                    s_st.update(cx, |st, cx| { st.settings.show_status_bar = !st.settings.show_status_bar; st.persist_settings(); cx.notify(); });
+                }))
+                .child(switch_row("opt-ui-cp", "Compact Download Rows", Some("Fit more items per screen"), cfg.compact_rows, p, move |_, _, cx| {
+                    s_cp.update(cx, |st, cx| { st.settings.compact_rows = !st.settings.compact_rows; st.persist_settings(); cx.notify(); });
+                }))
+                .child(section_label("VISIBLE COLUMNS", p))
+                .child(h_flex().gap(px(6.0))
+                    .child(choice_chip("col-sz", "Size", cfg.col_size, p, move |_, _, cx| { s_cs.update(cx, |st, cx| { st.settings.col_size = !st.settings.col_size; st.persist_settings(); cx.notify(); }); }))
+                    .child(choice_chip("col-sp", "Speed", cfg.col_speed, p, move |_, _, cx| { s_cv.update(cx, |st, cx| { st.settings.col_speed = !st.settings.col_speed; st.persist_settings(); cx.notify(); }); }))
+                    .child(choice_chip("col-et", "ETA", cfg.col_eta, p, move |_, _, cx| { s_ce.update(cx, |st, cx| { st.settings.col_eta = !st.settings.col_eta; st.persist_settings(); cx.notify(); }); })),
+                )
+                .child(section_label("THEME OVERRIDE", p))
+                .child(h_flex().gap(px(6.0)).children([
+                    (None, "Follow rustyfiles"),
+                    (Some(ThemeMode::Dark), "Dark"),
+                    (Some(ThemeMode::Light), "Light"),
+                    (Some(ThemeMode::Black), "OLED Black"),
+                ].into_iter().map(|(val, label)| {
+                    let s = s_th.clone();
+                    choice_chip(format!("opt-th-{label}"), label, cfg.theme_override == val, p, move |_, _, cx| {
+                        s.update(cx, |st, cx| { st.settings.theme_override = val; st.persist_settings(); cx.notify(); });
+                    })
+                })))
+                .child(section_label("WINDOW MATERIAL OVERRIDE", p))
+                .child(h_flex().gap(px(6.0)).children([
+                    (None, "Auto"),
+                    (Some(WindowMaterial::Mica), "Mica"),
+                    (Some(WindowMaterial::MicaAlt), "Mica Alt"),
+                    (Some(WindowMaterial::Acrylic), "Acrylic"),
+                    (Some(WindowMaterial::Solid), "Solid"),
+                    (Some(WindowMaterial::Glass), "HyperGlass"),
+                ].into_iter().map(|(val, label)| {
+                    let s = s_mt.clone();
+                    choice_chip(format!("opt-mt-{label}"), label, cfg.material_override == val, p, move |_, _, cx| {
+                        s.update(cx, |st, cx| { st.settings.material_override = val; st.persist_settings(); cx.notify(); });
+                    })
+                })))
+                .into_any_element()
+        }
+        OptionsTab::Integration => {
+            let s_reg = state.clone();
+            let s_unreg = state.clone();
+            let s_cfg = state.clone();
+            let cfg_path = std::path::PathBuf::from(config_dir_display);
+            v_flex()
+                .gap(px(10.0))
+                .child(section_label("RUSTYFILES LIVE LOOK", p))
+                .child(div().text_size(px(12.0)).text_color(p.text_secondary).child(if linked {
+                    "Connected to rustyfiles look.json — theme, accent, font, language, and material sync live."
+                } else {
+                    "Running standalone (Graphite fallback). Launch from rustyfiles to auto-sync look.json."
+                }))
+                .child(section_label("BROWSER NATIVE MESSAGING HOST (CHROME / EDGE / BRAVE)", p))
+                .child(h_flex().gap(px(8.0))
+                    .child(button("opt-reg", "Register Host", Some(IconName::Globe), true, p, move |_, _, cx| {
+                        s_reg.read(cx).engine.send(EngineCommand::RegisterBrowserHost);
+                    }))
+                    .child(button("opt-unreg", "Unregister", Some(IconName::X), false, p, move |_, _, cx| {
+                        s_unreg.read(cx).engine.send(EngineCommand::UnregisterBrowserHost);
+                    }))
+                    .child(button("opt-open-cfg", "Open Config Folder", Some(IconName::FolderOpen), false, p, move |_, _, cx| {
+                        s_cfg.read(cx).engine.send(EngineCommand::OpenFolder(cfg_path.clone()));
+                    })),
+                )
+                .into_any_element()
+        }
+    };
+
+    let st_save = state.clone();
+    let i_dir_save = inputs.opt_dir;
+    let i_ua_save = inputs.opt_ua;
+    let st_done = state;
+
+    v_flex()
+        .absolute()
+        .top(px(64.0))
+        .left(px(180.0))
+        .right(px(180.0))
+        .p(px(18.0))
+        .gap(px(12.0))
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(p.border)
+        .bg(p.card_bg)
+        .shadow_md()
+        .child(div().text_size(px(p.px_scaled(15.5))).text_color(p.text).child("Slipstream Options"))
+        .child(tab_strip)
+        .child(body)
+        .child(
+            h_flex()
+                .justify_end()
+                .gap(px(8.0))
+                .pt(px(6.0))
+                .border_t_1()
+                .border_color(p.divider)
+                .child(button("opt-close", "Close", None, false, p, move |_, _, cx| {
+                    st_done.update(cx, |st, cx| {
+                        st.modal = ActiveModal::None;
+                        cx.notify();
+                    });
+                }))
+                .child(button("opt-save", "Save & Apply", Some(IconName::Check), true, p, move |_, _, cx| {
+                    let dir_str = i_dir_save.read(cx).value().to_string();
+                    let ua_str = i_ua_save.read(cx).value().to_string();
+                    st_save.update(cx, |st, cx| {
+                        if !dir_str.trim().is_empty() {
+                            st.settings.default_download_dir = std::path::PathBuf::from(dir_str.trim());
+                        }
+                        st.settings.user_agent = ua_str.trim().to_string();
+                        st.persist_settings();
+                        st.modal = ActiveModal::None;
+                        cx.notify();
+                    });
+                })),
+        )
+        .into_any_element()
+}
+
+fn render_shortcuts(p: &ThemePalette, state: Entity<AppState>) -> AnyElement {
+    let rows = [
+        ("Ctrl+N", "Add new download (full options)"),
+        ("Ctrl+K", "Search / Quick Paste URL palette"),
+        ("Ctrl+O", "Open Options dialog"),
+        ("Space", "Toggle Inspector drawer"),
+        ("Delete", "Remove selected download"),
+        ("Double-click", "Open completed file"),
+        ("Esc", "Close active menu or dialog"),
+    ];
+    v_flex()
+        .absolute()
+        .top(px(100.0))
+        .left(px(300.0))
+        .right(px(300.0))
+        .p(px(18.0))
+        .gap(px(10.0))
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(p.border)
+        .bg(p.card_bg)
+        .shadow_md()
+        .child(div().text_size(px(p.px_scaled(15.0))).text_color(p.text).child("Keyboard Shortcuts"))
+        .children(rows.into_iter().map(|(k, desc)| {
+            h_flex()
+                .justify_between()
+                .py(px(2.0))
+                .child(div().text_size(px(12.0)).text_color(p.text_secondary).child(desc))
+                .child(key_chip(k, p))
+        }))
+        .child(h_flex().justify_end().child(button("keys-close", "Close", None, true, p, move |_, _, cx| {
+            state.update(cx, |st, cx| { st.modal = ActiveModal::None; cx.notify(); });
+        })))
+        .into_any_element()
+}
+
+fn render_about(p: &ThemePalette, state: Entity<AppState>, linked: bool) -> AnyElement {
+    v_flex()
+        .absolute()
+        .top(px(120.0))
+        .left(px(300.0))
+        .right(px(300.0))
+        .p(px(18.0))
+        .gap(px(10.0))
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(p.border)
+        .bg(p.card_bg)
+        .shadow_md()
+        .child(div().text_size(px(p.px_scaled(16.0))).text_color(p.text).child("Slipstream 0.1.0"))
+        .child(div().text_size(px(12.0)).text_color(p.text_secondary).child(
+            "Native Windows 11 download manager built on rustyfiles' rf-gpui, rf-ui, and rf-glass stack, powered by a supervised aria2c sidecar.",
+        ))
+        .child(div().text_size(px(11.5)).text_color(p.text_tertiary).child(format!(
+            "Look mode: {} • License: MIT",
+            if linked { "rustyfiles look.json" } else { "Standalone Graphite" }
+        )))
+        .child(h_flex().justify_end().child(button("about-close", "Close", None, true, p, move |_, _, cx| {
+            state.update(cx, |st, cx| { st.modal = ActiveModal::None; cx.notify(); });
+        })))
+        .into_any_element()
+}

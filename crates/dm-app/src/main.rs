@@ -128,7 +128,11 @@ fn main() {
 
     // 5. Full native GPUI desktop application.
     let (initial_look, look_path) = resolve_initial_look(&args);
-    let download_dir = args.downloads_dir.clone().unwrap_or_else(default_downloads_dir);
+    let fallback_dl = args.downloads_dir.clone().unwrap_or_else(default_downloads_dir);
+    let mut initial_settings = engine::load_settings_file(&config_dir, &fallback_dl);
+    if let Some(cli_dir) = args.downloads_dir.clone() {
+        initial_settings.default_download_dir = cli_dir;
+    }
     let open_settings = args.open_settings;
     let initial_add_url = args.add_url.clone();
 
@@ -143,61 +147,78 @@ fn main() {
     let engine = EngineHandle::start(
         data_dir.clone(),
         config_dir.clone(),
-        download_dir.clone(),
+        initial_settings.clone(),
         snapshot_tx,
         bridge_tx,
     );
 
     let _tray = tray::init_tray();
-    let initial_bg: WindowBackgroundAppearance = window_background_for(initial_look.effective_material());
+    let effective_mat = initial_settings
+        .material_override
+        .unwrap_or_else(|| initial_look.effective_material());
+    let initial_bg: WindowBackgroundAppearance = window_background_for(effective_mat);
     let has_look_file = look_path.is_some();
 
-    gpui_platform::application().run(move |cx: &mut App| {
-        let state = cx.new(|_| {
-            let mut st = AppState::new(
-                initial_look.clone(),
-                has_look_file,
-                download_dir.clone(),
-                snapshot_rx.clone(),
-                bridge_rx.clone(),
-                look_rx.clone(),
-                engine.clone(),
-            );
-            st.settings_open = open_settings;
-            if let Some(url) = initial_add_url.clone() {
-                st.open_add_modal(url);
-            }
-            st
+    gpui_platform::application()
+        .with_assets(rf_ui::IconAssets)
+        .run(move |cx: &mut App| {
+            rf_ui::init(cx, rf_ui::Interface::Workspace);
+
+            let state = cx.new(|_| {
+                let mut st = AppState::new(
+                    initial_look.clone(),
+                    has_look_file,
+                    initial_settings.clone(),
+                    config_dir.clone(),
+                    snapshot_rx.clone(),
+                    bridge_rx.clone(),
+                    look_rx.clone(),
+                    engine.clone(),
+                );
+                if open_settings {
+                    st.open_options(crate::state::OptionsTab::General);
+                }
+                if let Some(url) = initial_add_url.clone() {
+                    st.open_add_modal(url);
+                }
+                st
+            });
+
+            let init_rf_theme = {
+                let st = state.read(cx);
+                st.palette.to_rf_ui_theme(st.effective_material())
+            };
+            cx.set_global(init_rf_theme);
+
+            let bounds = Bounds::centered(None, size(px(1200.0), px(760.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(880.0), px(540.0))),
+                window_background: initial_bg,
+                window_decorations: Some(WindowDecorations::Client),
+                titlebar: Some(TitlebarOptions {
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(12.0), px(12.0))),
+                    title: None,
+                }),
+                app_owns_titlebar_drag: true,
+                ..Default::default()
+            };
+
+            let opened = cx.open_window(options, move |window, cx| {
+                window.set_window_title("Slipstream");
+                let prefill = initial_add_url.clone();
+                cx.new(|cx| SlipstreamWindow::new(state.clone(), prefill, window, cx))
+            });
+
+            cx.spawn(async move |cx| {
+                if let Err(e) = opened.await {
+                    log::error!("failed to open main window: {e:#}");
+                    let _ = cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
         });
-
-        let bounds = Bounds::centered(None, size(px(1180.0), px(740.0)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(860.0), px(520.0))),
-            window_background: initial_bg,
-            window_decorations: Some(WindowDecorations::Client),
-            titlebar: Some(TitlebarOptions {
-                appears_transparent: true,
-                traffic_light_position: Some(point(px(12.0), px(12.0))),
-                title: None,
-            }),
-            app_owns_titlebar_drag: true,
-            ..Default::default()
-        };
-
-        let opened = cx.open_window(options, move |window, cx| {
-            window.set_window_title("Slipstream");
-            cx.new(|cx| SlipstreamWindow::new(state.clone(), window, cx))
-        });
-
-        cx.spawn(async move |cx| {
-            if let Err(e) = opened.await {
-                log::error!("failed to open main window: {e:#}");
-                let _ = cx.update(|cx| cx.quit());
-            }
-        })
-        .detach();
-    });
 }
 
 fn run_native_host_mode(data_dir: &PathBuf) {

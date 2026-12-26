@@ -14,8 +14,9 @@ pub use look::{
     discover_look_path, load_look_file, parse_hex_color,
 };
 pub use models::{
-    AddDownloadRequest, DownloadItem, DownloadStatus, DriveInfo, EngineHealth, EngineSnapshot,
-    FileCategory, HostRule, HotSwapRequest, PostProcessOptions, QueueFilter, SpeedLimit,
+    AddDownloadRequest, AppSettings, DownloadItem, DownloadStatus, DriveInfo, EngineHealth,
+    EngineSnapshot, FileCategory, HostRule, HotSwapRequest, PostProcessOptions, QueueFilter,
+    SpeedLimit,
 };
 pub use ring_buffer::{SPARKLINE_SAMPLES, SpeedRingBuffer};
 

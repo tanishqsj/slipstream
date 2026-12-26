@@ -6,43 +6,43 @@ use std::path::PathBuf;
 use crossbeam_channel::Receiver;
 use dm_bridge::BridgeCommand;
 use dm_core::{
-    AddDownloadRequest, DownloadItem, EngineSnapshot, FileCategory, HotSwapRequest, Locale,
-    LookConfig, QueueFilter, SpeedLimit, Strings,
+    AddDownloadRequest, AppSettings, DownloadItem, DownloadStatus, EngineSnapshot, FileCategory,
+    HotSwapRequest, Locale, LookColors, LookConfig, QueueFilter, SpeedLimit, Strings,
+    WindowMaterial,
 };
 
 use crate::engine::{EngineCommand, EngineHandle};
 use crate::theme::ThemePalette;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuId {
+    Tasks,
+    File,
+    Downloads,
+    View,
+    Options,
+    Help,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AddField {
+pub enum OptionsTab {
     #[default]
-    Url,
-    Filename,
-    ExpectedSha256,
+    General,
+    Connection,
+    PostProcess,
+    Interface,
+    Integration,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActiveModal {
     None,
-    CommandPalette {
-        input: String,
-        error: Option<String>,
-    },
-    AddUrl {
-        url: String,
-        filename: String,
-        expected_sha256: String,
-        shrink_in_place: bool,
-        verify_sha256: bool,
-        focused: AddField,
-        error: Option<String>,
-    },
-    HotSwap {
-        id: String,
-        name: String,
-        new_url: String,
-        error: Option<String>,
-    },
+    CommandPalette { error: Option<String> },
+    AddUrl { shrink_in_place: bool, verify_sha256: bool, error: Option<String> },
+    HotSwap { id: String, name: String, error: Option<String> },
+    Options { tab: OptionsTab },
+    Shortcuts,
+    About,
 }
 
 pub struct AppState {
@@ -50,13 +50,15 @@ pub struct AppState {
     pub look: LookConfig,
     pub palette: ThemePalette,
     pub strings: Strings,
+    pub settings: AppSettings,
+    pub config_dir: PathBuf,
     pub linked_to_rustyfiles: bool,
-    pub default_download_dir: PathBuf,
     pub queue_filter: QueueFilter,
     pub category_filter: Option<FileCategory>,
+    pub search_query: String,
     pub selected_id: Option<String>,
     pub inspector_open: bool,
-    pub settings_open: bool,
+    pub open_menu: Option<MenuId>,
     pub modal: ActiveModal,
     pub engine: EngineHandle,
     pub snapshot_rx: Receiver<EngineSnapshot>,
@@ -69,26 +71,35 @@ impl AppState {
     pub fn new(
         look: LookConfig,
         linked_to_rustyfiles: bool,
-        default_download_dir: PathBuf,
+        settings: AppSettings,
+        config_dir: PathBuf,
         snapshot_rx: Receiver<EngineSnapshot>,
         bridge_rx: Receiver<BridgeCommand>,
         look_rx: Receiver<LookConfig>,
         engine: EngineHandle,
     ) -> Self {
-        let palette = ThemePalette::from_look(&look);
+        let mut effective = look.clone();
+        if let Some(mode) = settings.theme_override {
+            effective.theme = mode;
+            effective.colors = LookColors::for_mode(mode);
+            effective.accent = effective.colors.accent.clone();
+        }
+        let palette = ThemePalette::from_look(&effective);
         let strings = Strings::for_locale(Locale::from_code(&look.language));
         Self {
             snapshot: EngineSnapshot::default(),
             look,
             palette,
             strings,
+            settings,
+            config_dir,
             linked_to_rustyfiles,
-            default_download_dir,
             queue_filter: QueueFilter::All,
             category_filter: None,
+            search_query: String::new(),
             selected_id: None,
             inspector_open: true,
-            settings_open: false,
+            open_menu: None,
             modal: ActiveModal::None,
             engine,
             snapshot_rx,
@@ -97,29 +108,52 @@ impl AppState {
         }
     }
 
+    pub fn effective_look(&self) -> LookConfig {
+        let mut effective = self.look.clone();
+        if let Some(mode) = self.settings.theme_override {
+            effective.theme = mode;
+            effective.colors = LookColors::for_mode(mode);
+            effective.accent = effective.colors.accent.clone();
+        }
+        if let Some(mat) = self.settings.material_override {
+            effective.material = mat;
+        }
+        effective
+    }
+
+    pub fn effective_material(&self) -> WindowMaterial {
+        let eff = self.effective_look();
+        eff.effective_material()
+    }
+
+    pub fn rebuild_theme(&mut self) {
+        let eff = self.effective_look();
+        self.palette = ThemePalette::from_look(&eff);
+        self.strings = Strings::for_locale(Locale::from_code(&eff.language));
+    }
+
     pub fn apply_look(&mut self, look: LookConfig) {
-        self.palette = ThemePalette::from_look(&look);
-        self.strings = Strings::for_locale(Locale::from_code(&look.language));
         self.look = look;
+        self.rebuild_theme();
+    }
+
+    pub fn persist_settings(&mut self) {
+        self.rebuild_theme();
+        self.engine.send(EngineCommand::ApplySettings(self.settings.clone()));
     }
 
     pub fn filtered_items(&self) -> Vec<&DownloadItem> {
-        let query = match &self.modal {
-            ActiveModal::CommandPalette { input, .. } => input.trim().to_ascii_lowercase(),
-            _ => String::new(),
-        };
+        let q = self.search_query.trim().to_ascii_lowercase();
+        let filtering = !q.is_empty()
+            && !q.starts_with("http://")
+            && !q.starts_with("https://")
+            && !q.starts_with("magnet:");
         self.snapshot
             .items
             .iter()
             .filter(|item| item.matches_queue(self.queue_filter))
             .filter(|item| self.category_filter.is_none_or(|cat| item.category == cat))
-            .filter(|item| {
-                query.is_empty()
-                    || query.starts_with("http://")
-                    || query.starts_with("https://")
-                    || query.starts_with("magnet:")
-                    || item.name.to_ascii_lowercase().contains(&query)
-            })
+            .filter(|item| !filtering || item.name.to_ascii_lowercase().contains(&q))
             .collect()
     }
 
@@ -128,162 +162,32 @@ impl AppState {
         self.snapshot.items.iter().find(|i| i.id == id)
     }
 
-    pub fn has_text_modal(&self) -> bool {
-        !matches!(self.modal, ActiveModal::None)
+    pub fn open_command_palette(&mut self) {
+        self.open_menu = None;
+        self.modal = ActiveModal::CommandPalette { error: None };
     }
 
-    pub fn open_command_palette(&mut self, initial: String) {
-        self.modal = ActiveModal::CommandPalette {
-            input: initial,
-            error: None,
-        };
-    }
-
-    pub fn open_add_modal(&mut self, url: String) {
+    pub fn open_add_modal(&mut self, _prefill_ignored_here: String) {
+        self.open_menu = None;
         self.modal = ActiveModal::AddUrl {
-            url,
-            filename: String::new(),
-            expected_sha256: String::new(),
-            shrink_in_place: true,
-            verify_sha256: false,
-            focused: AddField::Url,
+            shrink_in_place: self.settings.default_shrink_in_place,
+            verify_sha256: self.settings.default_verify_sha256,
             error: None,
         };
     }
 
     pub fn open_hot_swap(&mut self, id: String, name: String) {
+        self.open_menu = None;
         self.modal = ActiveModal::HotSwap {
             id,
             name,
-            new_url: String::new(),
             error: None,
         };
     }
 
-    pub fn active_input_mut(&mut self) -> Option<&mut String> {
-        match &mut self.modal {
-            ActiveModal::None => None,
-            ActiveModal::CommandPalette { input, .. } => Some(input),
-            ActiveModal::AddUrl {
-                url,
-                filename,
-                expected_sha256,
-                focused,
-                ..
-            } => Some(match focused {
-                AddField::Url => url,
-                AddField::Filename => filename,
-                AddField::ExpectedSha256 => expected_sha256,
-            }),
-            ActiveModal::HotSwap { new_url, .. } => Some(new_url),
-        }
-    }
-
-    pub fn active_input_value(&self) -> Option<&str> {
-        match &self.modal {
-            ActiveModal::None => None,
-            ActiveModal::CommandPalette { input, .. } => Some(input.as_str()),
-            ActiveModal::AddUrl {
-                url,
-                filename,
-                expected_sha256,
-                focused,
-                ..
-            } => Some(match focused {
-                AddField::Url => url.as_str(),
-                AddField::Filename => filename.as_str(),
-                AddField::ExpectedSha256 => expected_sha256.as_str(),
-            }),
-            ActiveModal::HotSwap { new_url, .. } => Some(new_url.as_str()),
-        }
-    }
-
-    pub fn clear_modal_error(&mut self) {
-        match &mut self.modal {
-            ActiveModal::None => {}
-            ActiveModal::CommandPalette { error, .. }
-            | ActiveModal::AddUrl { error, .. }
-            | ActiveModal::HotSwap { error, .. } => *error = None,
-        }
-    }
-
-    pub fn push_text(&mut self, text: &str) {
-        let clean: String = text.chars().filter(|c| !matches!(c, '\r' | '\n' | '\t')).collect();
-        if clean.is_empty() {
-            return;
-        }
-        if let Some(target) = self.active_input_mut() {
-            target.push_str(&clean);
-        }
-        self.clear_modal_error();
-    }
-
-    pub fn pop_char(&mut self) {
-        if let Some(target) = self.active_input_mut() {
-            target.pop();
-        }
-        self.clear_modal_error();
-    }
-
-    pub fn clear_active_input(&mut self) {
-        if let Some(target) = self.active_input_mut() {
-            target.clear();
-        }
-        self.clear_modal_error();
-    }
-
-    pub fn next_field(&mut self) {
-        if let ActiveModal::AddUrl {
-            focused,
-            verify_sha256,
-            ..
-        } = &mut self.modal
-        {
-            *focused = match *focused {
-                AddField::Url => AddField::Filename,
-                AddField::Filename => {
-                    if *verify_sha256 {
-                        AddField::ExpectedSha256
-                    } else {
-                        AddField::Url
-                    }
-                }
-                AddField::ExpectedSha256 => AddField::Url,
-            };
-        }
-    }
-
-    pub fn submit_active_modal(&mut self) {
-        let current = self.modal.clone();
-        match current {
-            ActiveModal::None => {}
-            ActiveModal::CommandPalette { input, .. } => {
-                let trimmed = input.trim().to_string();
-                if dm_core::is_supported_url(&trimmed) {
-                    self.submit_add_url(trimmed, String::new(), String::new(), true, false);
-                } else if trimmed.is_empty() {
-                    self.open_add_modal(String::new());
-                } else {
-                    self.modal = ActiveModal::CommandPalette {
-                        input,
-                        error: Some("Paste a full http://, https://, or magnet:? link to download.".into()),
-                    };
-                }
-            }
-            ActiveModal::AddUrl {
-                url,
-                filename,
-                expected_sha256,
-                shrink_in_place,
-                verify_sha256,
-                ..
-            } => {
-                self.submit_add_url(url, filename, expected_sha256, shrink_in_place, verify_sha256);
-            }
-            ActiveModal::HotSwap { id, new_url, .. } => {
-                self.submit_hot_swap(id, new_url);
-            }
-        }
+    pub fn open_options(&mut self, tab: OptionsTab) {
+        self.open_menu = None;
+        self.modal = ActiveModal::Options { tab };
     }
 
     pub fn submit_add_url(
@@ -293,21 +197,21 @@ impl AppState {
         expected_sha256: String,
         shrink_in_place: bool,
         verify_sha256: bool,
-    ) {
+    ) -> bool {
         let trimmed = url.trim().to_string();
         if !dm_core::is_supported_url(&trimmed) {
             if let ActiveModal::AddUrl { error, .. } = &mut self.modal {
                 *error = Some("Enter a valid http://, https://, or magnet:? URL.".into());
             }
-            return;
+            return false;
         }
         let custom_name = (!filename.trim().is_empty()).then(|| filename.trim().to_string());
         let expected = (!expected_sha256.trim().is_empty()).then(|| expected_sha256.trim().to_string());
         self.engine.send(EngineCommand::AddDownload(AddDownloadRequest {
             url: trimmed,
             filename: custom_name,
-            dir: Some(self.default_download_dir.clone()),
-            max_connections: 16,
+            dir: Some(self.settings.default_download_dir.clone()),
+            max_connections: self.settings.max_connections_per_server,
             post_process: dm_core::PostProcessOptions {
                 shrink_in_place,
                 auto_extract: shrink_in_place,
@@ -317,19 +221,20 @@ impl AppState {
             ..Default::default()
         }));
         self.modal = ActiveModal::None;
+        true
     }
 
-    pub fn submit_hot_swap(&mut self, id: String, new_url: String) {
+    pub fn submit_hot_swap(&mut self, id: String, new_url: String) -> bool {
         let trimmed = new_url.trim().to_string();
         if !dm_core::is_supported_url(&trimmed) {
             if let ActiveModal::HotSwap { error, .. } = &mut self.modal {
                 *error = Some("Enter a valid http://, https://, or magnet:? URL.".into());
             }
-            return;
+            return false;
         }
         let Some(item) = self.snapshot.items.iter().find(|i| i.id == id).cloned() else {
             self.modal = ActiveModal::None;
-            return;
+            return true;
         };
         self.engine.send(EngineCommand::HotSwap {
             item,
@@ -342,6 +247,26 @@ impl AppState {
             },
         });
         self.modal = ActiveModal::None;
+        true
+    }
+
+    pub fn remove_completed(&mut self) {
+        let entries: Vec<(String, Option<String>)> = self
+            .snapshot
+            .items
+            .iter()
+            .filter(|i| i.status == DownloadStatus::Complete)
+            .map(|i| (i.id.clone(), i.gid.clone()))
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        if let Some(sel) = &self.selected_id
+            && entries.iter().any(|(id, _)| id == sel)
+        {
+            self.selected_id = None;
+        }
+        self.engine.send(EngineCommand::RemoveCompleted(entries));
     }
 
     pub fn toggle_post_process(&mut self, id: &str, toggle_shrink: bool, toggle_verify: bool) {
@@ -362,15 +287,21 @@ impl AppState {
         });
     }
 
-    pub fn cycle_speed_limit(&self) {
-        let next = match self.snapshot.speed_limit.bytes_per_sec {
-            0 => 10 * 1024 * 1024,
+    pub fn set_speed_limit_bps(&mut self, bytes_per_sec: u64) {
+        self.settings.speed_limit_bps = bytes_per_sec;
+        self.engine.send(EngineCommand::SetSpeedLimit(SpeedLimit { bytes_per_sec }));
+        self.persist_settings();
+    }
+
+    pub fn cycle_speed_limit(&mut self) {
+        let next = match self.settings.speed_limit_bps {
+            0 => 25 * 1024 * 1024,
+            26_214_400 => 10 * 1024 * 1024,
             10_485_760 => 5 * 1024 * 1024,
             5_242_880 => 2 * 1024 * 1024,
+            2_097_152 => 1024 * 1024,
             _ => 0,
         };
-        self.engine.send(EngineCommand::SetSpeedLimit(SpeedLimit {
-            bytes_per_sec: next,
-        }));
+        self.set_speed_limit_bps(next);
     }
 }

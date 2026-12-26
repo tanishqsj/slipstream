@@ -1,16 +1,17 @@
 //! Background `tokio` engine handle bridging SQLite, `aria2c` supervisor, WebSocket events,
 //! telemetry poller, `dm-bridge` HTTP server, and `dm-postprocess` workers to GPUI.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossbeam_channel::Sender;
 use dm_aria2::{Aria2Client, Aria2Config, Aria2Supervisor, EngineEvent, PollerCommand, spawn_poller};
 use dm_bridge::{BridgeCommand, start_bridge};
 use dm_core::{
-    AddDownloadRequest, DownloadItem, DownloadStatus, EngineHealth, EngineSnapshot, HotSwapRequest,
-    PostProcessOptions, SpeedLimit, classify_category, extract_filename, is_supported_url,
+    AddDownloadRequest, AppSettings, DownloadItem, DownloadStatus, EngineHealth, EngineSnapshot,
+    HotSwapRequest, PostProcessOptions, SpeedLimit, classify_category, extract_filename,
+    is_supported_url,
 };
 use dm_storage::Storage;
 use dm_win32::toast::{DEFAULT_APP_ID, show_toast};
@@ -23,13 +24,42 @@ pub enum EngineCommand {
     AddDownload(AddDownloadRequest),
     Pause { id: String, gid: Option<String> },
     Resume { id: String, gid: Option<String> },
+    PauseAll,
+    ResumeAll,
     Remove { id: String, gid: Option<String> },
+    RemoveCompleted(Vec<(String, Option<String>)>),
     HotSwap { item: DownloadItem, req: HotSwapRequest },
     SetSpeedLimit(SpeedLimit),
     UpdatePostProcess { id: String, opts: PostProcessOptions },
+    ApplySettings(AppSettings),
+    RegisterBrowserHost,
+    UnregisterBrowserHost,
     OpenFolder(PathBuf),
     OpenFile(PathBuf),
     Shutdown,
+}
+
+pub fn load_settings_file(config_dir: &Path, fallback_download_dir: &Path) -> AppSettings {
+    let path = config_dir.join("settings.json");
+    let mut settings: AppSettings = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    if settings.default_download_dir.as_os_str().is_empty() {
+        settings.default_download_dir = fallback_download_dir.to_path_buf();
+    }
+    settings
+}
+
+pub fn save_settings_file(config_dir: &Path, settings: &AppSettings) {
+    let _ = std::fs::create_dir_all(config_dir);
+    let path = config_dir.join("settings.json");
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(bytes) = serde_json::to_vec_pretty(settings)
+        && std::fs::write(&tmp, bytes).is_ok()
+    {
+        let _ = std::fs::rename(&tmp, &path);
+    }
 }
 
 #[derive(Clone)]
@@ -40,8 +70,8 @@ pub struct EngineHandle {
 impl EngineHandle {
     pub fn start(
         data_dir: PathBuf,
-        _config_dir: PathBuf,
-        default_download_dir: PathBuf,
+        config_dir: PathBuf,
+        initial_settings: AppSettings,
         snapshot_tx: Sender<EngineSnapshot>,
         bridge_tx: Sender<BridgeCommand>,
     ) -> Self {
@@ -70,8 +100,9 @@ impl EngineHandle {
                         Some(s) => s.list_downloads().await.unwrap_or_default(),
                         None => Vec::new(),
                     };
+                    let mut active_download_dir = initial_settings.default_download_dir.clone();
+                    let toasts_enabled = Arc::new(AtomicBool::new(initial_settings.toast_notifications));
 
-                    // Start local authenticated HTTP bridge for the Chrome/Edge extension.
                     let bridge_token = dm_aria2::supervisor::generate_rpc_secret();
                     if let Ok(addr) = start_bridge(0, bridge_token.clone(), bridge_tx).await {
                         let meta = json!({ "port": addr.port(), "token": bridge_token });
@@ -82,10 +113,14 @@ impl EngineHandle {
                         log::info!("dm-bridge listening on http://{addr}");
                     }
 
-                    // Start supervised aria2c daemon (or report unavailable clearly without crashing UI).
                     let (supervisor, client, ws_url, rpc_port) =
-                        match Aria2Config::new(data_dir.clone(), default_download_dir.clone()) {
-                            Ok(cfg) => {
+                        match Aria2Config::new(data_dir.clone(), active_download_dir.clone()) {
+                            Ok(mut cfg) => {
+                                cfg.max_concurrent_downloads =
+                                    initial_settings.max_concurrent_downloads.clamp(1, 16);
+                                cfg.max_connections_per_server =
+                                    initial_settings.max_connections_per_server.clamp(1, 16);
+                                cfg.split = initial_settings.max_connections_per_server.clamp(1, 16);
                                 let port = cfg.rpc_port;
                                 let rpc_url = cfg.rpc_url();
                                 let ws_url = cfg.ws_url();
@@ -109,6 +144,21 @@ impl EngineHandle {
                             }
                         };
 
+                    let initial_limit = SpeedLimit {
+                        bytes_per_sec: initial_settings.speed_limit_bps,
+                    };
+                    if let Some(c) = &client {
+                        let _ = c
+                            .apply_global_options(
+                                initial_settings.max_concurrent_downloads,
+                                initial_settings.max_connections_per_server,
+                                initial_limit,
+                                &active_download_dir,
+                                &initial_settings.user_agent,
+                            )
+                            .await;
+                    }
+
                     let (event_tx, mut event_rx) = mpsc::channel::<EngineEvent>(64);
                     let poller = client.as_ref().map(|c| {
                         spawn_poller(
@@ -116,15 +166,18 @@ impl EngineHandle {
                             ws_url,
                             rpc_port,
                             initial_items.clone(),
-                            SpeedLimit::UNLIMITED,
+                            initial_limit,
                             snapshot_tx.clone(),
                             event_tx,
                         )
                     });
 
-                    // Handle completion, link-expired, and post-processing events off the UI thread.
+                    if let Some(p) = &poller {
+                        p.send_cmd(PollerCommand::SetBlockSleep(initial_settings.block_sleep));
+                    }
                     let storage_ev = storage.clone();
                     let data_dir_ev = data_dir.clone();
+                    let toasts_ev = toasts_enabled.clone();
                     let rt_handle = tokio::runtime::Handle::current();
                     tokio::spawn(async move {
                         while let Some(ev) = event_rx.recv().await {
@@ -144,11 +197,13 @@ impl EngineHandle {
                                             finished_ms: chrono::Utc::now().timestamp_millis(),
                                         },
                                     );
-                                    let _ = show_toast(
-                                        DEFAULT_APP_ID,
-                                        "Download complete",
-                                        &item.name,
-                                    );
+                                    if toasts_ev.load(Ordering::Relaxed) {
+                                        let _ = show_toast(
+                                            DEFAULT_APP_ID,
+                                            "Download complete",
+                                            &item.name,
+                                        );
+                                    }
                                     run_post_process(item, storage_ev.clone(), rt_handle.clone());
                                 }
                                 EngineEvent::LinkExpired(item) => {
@@ -159,11 +214,13 @@ impl EngineHandle {
                                             .unwrap_or("Signed link expired (403/410)");
                                         let _ = s.mark_link_expired(&item.id, msg).await;
                                     }
-                                    let _ = show_toast(
-                                        DEFAULT_APP_ID,
-                                        "Link expired — ready to hot-swap",
-                                        &item.name,
-                                    );
+                                    if toasts_ev.load(Ordering::Relaxed) {
+                                        let _ = show_toast(
+                                            DEFAULT_APP_ID,
+                                            "Link expired — ready to hot-swap",
+                                            &item.name,
+                                        );
+                                    }
                                 }
                                 EngineEvent::Failed(item) => {
                                     if let Some(s) = &storage_ev {
@@ -174,13 +231,22 @@ impl EngineHandle {
                         }
                     });
 
+                    let mut current_max_conn = initial_settings.max_connections_per_server.clamp(1, 16);
+                    let mut current_ua = initial_settings.user_agent.clone();
+
                     while let Some(cmd) = cmd_rx.recv().await {
                         match cmd {
-                            EngineCommand::AddDownload(req) => {
+                            EngineCommand::AddDownload(mut req) => {
                                 if !is_supported_url(&req.url) {
                                     continue;
                                 }
-                                let dir = req.dir.clone().unwrap_or_else(|| default_download_dir.clone());
+                                if req.max_connections == 0 {
+                                    req.max_connections = current_max_conn;
+                                }
+                                if req.user_agent.is_none() && !current_ua.trim().is_empty() {
+                                    req.user_agent = Some(current_ua.clone());
+                                }
+                                let dir = req.dir.clone().unwrap_or_else(|| active_download_dir.clone());
                                 let out = req
                                     .filename
                                     .clone()
@@ -228,6 +294,16 @@ impl EngineHandle {
                                     let _ = c.unpause(&gid).await;
                                 }
                             }
+                            EngineCommand::PauseAll => {
+                                if let Some(c) = &client {
+                                    let _ = c.pause_all().await;
+                                }
+                            }
+                            EngineCommand::ResumeAll => {
+                                if let Some(c) = &client {
+                                    let _ = c.unpause_all().await;
+                                }
+                            }
                             EngineCommand::Remove { id, gid } => {
                                 if let Some(g) = gid
                                     && let Some(c) = &client
@@ -240,6 +316,21 @@ impl EngineHandle {
                                 }
                                 if let Some(s) = &storage {
                                     let _ = s.delete_download(&id).await;
+                                }
+                            }
+                            EngineCommand::RemoveCompleted(entries) => {
+                                for (id, gid) in entries {
+                                    if let Some(g) = gid
+                                        && let Some(c) = &client
+                                    {
+                                        let _ = c.remove_download_result(&g).await;
+                                    }
+                                    if let Some(p) = &poller {
+                                        p.send_cmd(PollerCommand::Remove(id.clone()));
+                                    }
+                                    if let Some(s) = &storage {
+                                        let _ = s.delete_download(&id).await;
+                                    }
                                 }
                             }
                             EngineCommand::HotSwap { item, req } => {
@@ -278,6 +369,7 @@ impl EngineHandle {
                             EngineCommand::SetSpeedLimit(limit) => {
                                 if let Some(p) = &poller {
                                     p.send_cmd(PollerCommand::SetSpeedLimit(limit));
+                                    p.send_cmd(PollerCommand::SetBlockSleep(settings.block_sleep));
                                 }
                                 if let Some(c) = &client {
                                     let _ = c.set_global_speed_limit(limit).await;
@@ -298,6 +390,47 @@ impl EngineHandle {
                                 if let Some(s) = &storage {
                                     let _ = s.update_post_process(&id, &opts).await;
                                 }
+                            }
+                            EngineCommand::ApplySettings(settings) => {
+                                save_settings_file(&config_dir, &settings);
+                                active_download_dir = settings.default_download_dir.clone();
+                                current_max_conn = settings.max_connections_per_server.clamp(1, 16);
+                                current_ua = settings.user_agent.clone();
+                                toasts_enabled.store(settings.toast_notifications, Ordering::Relaxed);
+                                if let Ok(exe) = std::env::current_exe() {
+                                    let _ = dm_win32::set_autostart(settings.start_with_windows, &exe);
+                                }
+                                let limit = SpeedLimit {
+                                    bytes_per_sec: settings.speed_limit_bps,
+                                };
+                                if let Some(p) = &poller {
+                                    p.send_cmd(PollerCommand::SetSpeedLimit(limit));
+                                    p.send_cmd(PollerCommand::SetBlockSleep(settings.block_sleep));
+                                }
+                                if let Some(c) = &client {
+                                    let _ = c
+                                        .apply_global_options(
+                                            settings.max_concurrent_downloads,
+                                            current_max_conn,
+                                            limit,
+                                            &active_download_dir,
+                                            &current_ua,
+                                        )
+                                        .await;
+                                }
+                                if let Some(s) = &storage
+                                    && let Ok(json_str) = serde_json::to_string(&settings)
+                                {
+                                    let _ = s.set_setting("app_settings", &json_str).await;
+                                }
+                            }
+                            EngineCommand::RegisterBrowserHost => {
+                                if let Ok(exe) = std::env::current_exe() {
+                                    let _ = dm_bridge::register_native_host(&exe, &data_dir, &[]);
+                                }
+                            }
+                            EngineCommand::UnregisterBrowserHost => {
+                                dm_bridge::unregister_native_host(Some(&data_dir));
                             }
                             EngineCommand::OpenFolder(path) => {
                                 open_in_explorer(path);

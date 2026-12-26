@@ -202,6 +202,36 @@ impl Aria2Client {
         .await
     }
 
+    pub async fn apply_global_options(
+        &self,
+        max_concurrent: u32,
+        max_connections: u32,
+        speed_limit: SpeedLimit,
+        default_dir: &Path,
+        user_agent: &str,
+    ) -> Result<Value, RpcError> {
+        let mut opts = Map::new();
+        opts.insert("max-concurrent-downloads".into(), json!(max_concurrent.clamp(1, 16).to_string()));
+        opts.insert("max-connection-per-server".into(), json!(max_connections.clamp(1, 16).to_string()));
+        opts.insert("split".into(), json!(max_connections.clamp(1, 16).to_string()));
+        opts.insert("max-overall-download-limit".into(), json!(speed_limit.to_aria2_value()));
+        if !default_dir.as_os_str().is_empty() {
+            opts.insert("dir".into(), json!(default_dir.display().to_string()));
+        }
+        if !user_agent.trim().is_empty() {
+            opts.insert("user-agent".into(), json!(user_agent.trim()));
+        }
+        self.call("aria2.changeGlobalOption", vec![Value::Object(opts)]).await
+    }
+
+    pub async fn pause_all(&self) -> Result<Value, RpcError> {
+        self.call("aria2.pauseAll", vec![]).await
+    }
+
+    pub async fn unpause_all(&self) -> Result<Value, RpcError> {
+        self.call("aria2.unpauseAll", vec![]).await
+    }
+
     pub async fn shutdown(&self) -> Result<Value, RpcError> {
         self.call("aria2.shutdown", vec![]).await
     }

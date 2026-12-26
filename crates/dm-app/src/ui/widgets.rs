@@ -1,14 +1,13 @@
-//! Reusable GPUI layout, button, input, and `rustyfiles`-inspired data-visualization primitives.
-//!
-//! Includes `rustyfiles`'s molten multi-segment bar (with hot writing caps), piece-map bar,
-//! global speed skyline, Fluent selection pill, fixed-width tabular metric columns, and key chips.
+//! Reusable GPUI layout, `rf-ui` icon/input/switch wrappers, and `rustyfiles`-inspired visualizations.
 
 use dm_core::SegmentRange;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, ClickEvent, Div, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px, relative, rgb,
+    AnyElement, App, ClickEvent, Div, Entity, Hsla, InteractiveElement, IntoElement, ParentElement,
+    Point, Pixels, SharedString, StatefulInteractiveElement, Styled, Window, div, px, relative, rgb,
 };
+use rf_ui::input::{Input, InputState};
+use rf_ui::{Icon, IconName, tooltip};
 
 use crate::theme::ThemePalette;
 
@@ -24,13 +23,76 @@ pub fn v_flex() -> Div {
     div().flex().flex_col()
 }
 
+/// No-op context menu handler for `rf_ui::input::Input::new`.
+pub fn noop_input_menu(_: &Entity<InputState>, _: Point<Pixels>, _: &mut Window, _: &mut App) {}
+
+/// Renders a real `rf_ui::input::Input` (blinking caret, selection, IME, undo/redo, clipboard)
+/// paired with optional inline Paste / Clear icon buttons.
+pub fn rf_input_row(
+    id_prefix: &'static str,
+    input: &Entity<InputState>,
+    p: &ThemePalette,
+    on_paste: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_clear: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let hover = p.hover;
+    h_flex()
+        .w_full()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    Input::new(input, noop_input_menu)
+                        .form(p.content_bg)
+                        .w_full(),
+                ),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-paste")))
+                .size(px(30.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(p.border)
+                .bg(p.selection)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .tooltip(|_, cx| tooltip::label("Paste from clipboard", cx))
+                .on_click(on_paste)
+                .child(Icon::new(IconName::ClipboardPaste).size(px(14.0)).text_color(p.accent)),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-clear")))
+                .size(px(30.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(p.border)
+                .bg(p.content_bg)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .tooltip(|_, cx| tooltip::label("Clear", cx))
+                .on_click(on_clear)
+                .child(Icon::new(IconName::X).size(px(14.0)).text_color(p.text_secondary)),
+        )
+        .into_any_element()
+}
+
 /// Fluent rounded vertical selection pill inspired by `rustyfiles::theme::selection_pill`.
 pub fn selection_pill(color: Hsla) -> Div {
     div()
         .absolute()
         .left(px(0.0))
-        .top(px(12.0))
-        .bottom(px(12.0))
+        .top(px(10.0))
+        .bottom(px(10.0))
         .w(px(3.0))
         .rounded(px(1.5))
         .bg(color)
@@ -48,7 +110,7 @@ pub fn metric_col(width_px: f32, text: impl Into<SharedString>, color: Hsla) -> 
         .child(text.into())
 }
 
-/// Compact shortcut hint chip (`Ctrl+K`, `Space`, `Del`), inspired by `rustyfiles`'s command palette.
+/// Compact shortcut hint chip (`Ctrl+K`, `Space`, `Del`).
 pub fn key_chip(label: &'static str, p: &ThemePalette) -> impl IntoElement {
     div()
         .px(px(5.0))
@@ -80,8 +142,8 @@ pub fn progress_bar(fraction: f32, fill: Hsla, track: Hsla, height_px: f32) -> A
         .into_any_element()
 }
 
-/// `rustyfiles`-inspired **molten multi-segment bar**: splits an HTTP download across its
-/// connection byte ranges, with a bright leading "hot cap" on actively writing connections.
+/// `rustyfiles`-inspired **molten multi-segment bar**: proportional connection spans with bright
+/// leading hot caps on actively writing connections.
 pub fn molten_segment_bar(
     segments: &[SegmentRange],
     total: u64,
@@ -130,8 +192,7 @@ pub fn molten_segment_bar(
     row.into_any_element()
 }
 
-/// Compact torrent/heatmap progress bar (64 cells, opacity ramp `0.2 + 0.8 * f`),
-/// inspired by `rustyfiles`'s `downloads_view::map_bar`.
+/// Compact 64-cell piece-map progress bar for torrents.
 pub fn piece_map_bar(buckets: &[f32], fill: Hsla, track: Hsla, height_px: f32) -> AnyElement {
     let n = buckets.len().min(64).max(1);
     let mut row = h_flex()
@@ -174,8 +235,7 @@ pub fn searching_bar(accent: Hsla, track: Hsla, height_px: f32) -> AnyElement {
         .into_any_element()
 }
 
-/// Global speed skyline inspired by `rustyfiles`'s `DownloadsView::render_skyline`:
-/// thin columns over a crisp hairline baseline, brightest at the newest reading on the right.
+/// Global speed skyline inspired by `rustyfiles::DownloadsView::render_skyline`.
 pub fn skyline_chart(normalized: &[f32], p: &ThemePalette, height_px: f32) -> AnyElement {
     let n = normalized.len().max(1);
     let mut bars = h_flex().size_full().items_end().gap(px(2.0));
@@ -238,7 +298,7 @@ pub fn chunk_heatmap(buckets: &[f32], p: &ThemePalette) -> AnyElement {
         .into_any_element()
 }
 
-/// Real-time 60-sample speed sparkline rendered as thin GPU bars inside the Inspector.
+/// Real-time 60-sample speed sparkline rendered inside the Inspector.
 pub fn speed_sparkline(normalized: &[f32], p: &ThemePalette, height_px: f32) -> AnyElement {
     div()
         .w_full()
@@ -263,10 +323,11 @@ pub fn badge(text: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> impl IntoElem
         .child(text.into())
 }
 
-/// Primary or secondary button.
+/// Primary or secondary button with optional Lucide SVG icon.
 pub fn button(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
+    icon: Option<IconName>,
     primary: bool,
     p: &ThemePalette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -275,10 +336,11 @@ pub fn button(
     let fg = if primary { p.accent_text } else { p.text };
     let hover = if primary { p.accent.opacity(0.86) } else { p.hover };
     let border = if primary { p.accent } else { p.border };
-    div()
+    h_flex()
         .id(id.into())
-        .px(px(12.0))
-        .py(px(6.0))
+        .px(px(10.0))
+        .py(px(5.0))
+        .gap(px(6.0))
         .rounded(px(6.0))
         .border_1()
         .border_color(border)
@@ -288,146 +350,210 @@ pub fn button(
         .text_size(px(p.px_scaled(12.0)))
         .text_color(fg)
         .on_click(on_click)
+        .when(icon.is_some(), |el| {
+            el.child(Icon::new(icon.unwrap()).size(px(14.0)).text_color(fg))
+        })
         .child(label.into())
 }
 
-/// Small inline icon/text button for download rows.
-pub fn row_action(
+/// IDM-style toolbar button with Lucide SVG icon, optional short caption, and Fluent tooltip.
+#[allow(clippy::too_many_arguments)]
+pub fn toolbar_btn(
+    id: &'static str,
+    icon: IconName,
+    label: Option<&'static str>,
+    tip: &'static str,
+    active: bool,
+    enabled: bool,
+    p: &ThemePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let fg = if !enabled {
+        p.text_tertiary
+    } else if active {
+        p.accent
+    } else {
+        p.text
+    };
+    let hover = p.hover;
+    let bg = if active { p.selection } else { p.sidebar_bg };
+    h_flex()
+        .id(id)
+        .h(px(30.0))
+        .px(px(if label.is_some() { 8.0 } else { 7.0 }))
+        .gap(px(5.0))
+        .rounded(px(6.0))
+        .bg(bg)
+        .text_size(px(p.px_scaled(11.5)))
+        .text_color(fg)
+        .when(enabled, |el| {
+            el.cursor_pointer().hover(move |s| s.bg(hover)).on_click(on_click)
+        })
+        .tooltip(move |_, cx| tooltip::label(tip, cx))
+        .child(Icon::new(icon).size(px(15.0)).text_color(fg))
+        .when(label.is_some(), |el| el.child(label.unwrap()))
+}
+
+/// Small inline Lucide SVG icon button for download rows.
+pub fn row_icon_btn(
     id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
+    icon: IconName,
+    tip: &'static str,
     fg: Hsla,
-    bg: Hsla,
-    hover: Hsla,
+    hover_bg: Hsla,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id.into())
-        .px(px(7.0))
-        .py(px(3.0))
+        .size(px(26.0))
+        .flex()
+        .items_center()
+        .justify_center()
         .rounded(px(5.0))
-        .bg(bg)
         .cursor_pointer()
-        .hover(move |s| s.bg(hover))
-        .text_size(px(11.0))
-        .text_color(fg)
+        .hover(move |s| s.bg(hover_bg))
+        .tooltip(move |_, cx| tooltip::label(tip, cx))
         .on_click(on_click)
-        .child(label.into())
+        .child(Icon::new(icon).size(px(14.0)).text_color(fg))
 }
 
-/// Clickable checkbox toggle row.
-pub fn checkbox_row(
+/// Fluent pill toggle switch inspired by `rustyfiles` Settings.
+pub fn switch_row(
     id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-    checked: bool,
+    label: &'static str,
+    desc: Option<&'static str>,
+    on: bool,
     p: &ThemePalette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let hover = p.hover;
-    let box_bg = if checked { p.accent } else { p.content_bg };
-    let box_border = if checked { p.accent } else { p.border };
+    let track_bg = if on { p.accent } else { p.divider };
+    let thumb_bg = if on { p.accent_text } else { p.text_secondary };
     h_flex()
         .id(id.into())
+        .w_full()
         .px(px(6.0))
-        .py(px(4.0))
-        .gap(px(8.0))
-        .rounded(px(5.0))
+        .py(px(5.0))
+        .gap(px(10.0))
+        .justify_between()
+        .rounded(px(6.0))
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
         .on_click(on_click)
         .child(
-            div()
-                .size(px(15.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(box_border)
-                .bg(box_bg)
-                .text_size(px(10.0))
-                .text_color(p.accent_text)
-                .when(checked, |el| el.child("✓")),
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .text_size(px(p.px_scaled(12.5)))
+                        .text_color(p.text)
+                        .child(label),
+                )
+                .when(desc.is_some(), |el| {
+                    el.child(
+                        div()
+                            .text_size(px(p.px_scaled(11.0)))
+                            .text_color(p.text_tertiary)
+                            .child(desc.unwrap()),
+                    )
+                }),
         )
         .child(
-            div()
-                .text_size(px(p.px_scaled(12.0)))
-                .text_color(p.text_secondary)
-                .child(label.into()),
+            h_flex()
+                .w(px(36.0))
+                .h(px(20.0))
+                .px(px(3.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(track_bg)
+                .when(on, |el| el.justify_end())
+                .child(div().size(px(14.0)).rounded_full().bg(thumb_bg)),
         )
 }
 
-/// Editable single-line input box rendered directly in GPUI with visible caret,
-/// placeholder text, inline Paste button, and Clear (`×`) button.
-#[allow(clippy::too_many_arguments)]
-pub fn text_input_box(
+/// Selectable chip used in Options steppers (connections, concurrency, speed presets, theme, material).
+pub fn choice_chip(
     id: impl Into<SharedString>,
-    value: &str,
-    placeholder: &str,
-    focused: bool,
+    label: impl Into<SharedString>,
+    selected: bool,
     p: &ThemePalette,
-    on_focus: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_paste: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_clear: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let id_str: SharedString = id.into();
-    let paste_id = SharedString::from(format!("{id_str}-paste"));
-    let clear_id = SharedString::from(format!("{id_str}-clear"));
-    let border = if focused { p.accent } else { p.border };
-    let display = if value.is_empty() {
-        placeholder.to_string()
-    } else {
-        value.to_string()
-    };
-    let text_color = if value.is_empty() {
-        p.text_tertiary
-    } else {
-        p.text
-    };
-    let has_value = !value.is_empty();
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
     let hover = p.hover;
-
-    h_flex()
-        .id(id_str)
-        .w_full()
-        .min_h(px(36.0))
+    div()
+        .id(id.into())
         .px(px(10.0))
-        .py(px(5.0))
-        .gap(px(6.0))
-        .rounded(px(7.0))
+        .py(px(4.0))
+        .rounded(px(6.0))
         .border_1()
-        .border_color(border)
-        .bg(p.content_bg)
+        .border_color(if selected { p.accent } else { p.border })
+        .bg(if selected { p.selection } else { p.content_bg })
         .cursor_pointer()
-        .on_click(on_focus)
+        .hover(move |s| s.bg(if selected { p.selection } else { hover }))
+        .text_size(px(p.px_scaled(11.5)))
+        .text_color(if selected { p.accent } else { p.text_secondary })
+        .on_click(on_click)
+        .child(label.into())
+}
+
+/// Dropdown menu item row inside the IDM menu bar.
+pub fn menu_item(
+    id: &'static str,
+    label: &'static str,
+    icon: Option<IconName>,
+    shortcut: Option<&'static str>,
+    checked: Option<bool>,
+    p: &ThemePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let hover = p.hover;
+    h_flex()
+        .id(id)
+        .w_full()
+        .px(px(10.0))
+        .py(px(6.0))
+        .gap(px(8.0))
+        .justify_between()
+        .rounded(px(5.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .text_size(px(p.px_scaled(12.0)))
+        .text_color(p.text)
+        .on_click(on_click)
         .child(
             h_flex()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .text_size(px(p.px_scaled(12.5)))
-                .text_color(text_color)
-                .child(display)
-                .when(focused, |el| {
-                    el.child(div().w(px(1.5)).h(px(14.0)).ml(px(1.0)).bg(p.accent))
-                }),
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .w(px(16.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(checked == Some(true), |el| {
+                            el.child(Icon::new(IconName::Check).size(px(13.0)).text_color(p.accent))
+                        })
+                        .when(checked.is_none() && icon.is_some(), |el| {
+                            el.child(
+                                Icon::new(icon.unwrap())
+                                    .size(px(13.0))
+                                    .text_color(p.text_secondary),
+                            )
+                        }),
+                )
+                .child(label),
         )
-        .when(has_value, |el| {
-            el.child(row_action(
-                clear_id,
-                "×",
-                p.text_secondary,
-                p.sidebar_bg,
-                hover,
-                on_clear,
-            ))
+        .when(shortcut.is_some(), |el| {
+            el.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(p.text_tertiary)
+                    .child(shortcut.unwrap()),
+            )
         })
-        .child(row_action(
-            paste_id,
-            "Paste",
-            p.accent,
-            p.selection,
-            hover,
-            on_paste,
-        ))
-        .into_any_element()
+}
+
+pub fn menu_divider(p: &ThemePalette) -> impl IntoElement {
+    div().w_full().h(px(1.0)).my(px(3.0)).bg(p.divider)
 }

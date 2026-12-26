@@ -73,6 +73,27 @@ impl ThemePalette {
     pub fn px_scaled(&self, base: f32) -> f32 {
         (base * self.text_scale).round()
     }
+
+    pub fn to_rf_ui_theme(&self, material: WindowMaterial) -> rf_ui::Theme {
+        let rf_mat = match material {
+            WindowMaterial::Mica => rf_ui::look::Material::Mica,
+            WindowMaterial::MicaAlt => rf_ui::look::Material::MicaAlt,
+            WindowMaterial::Acrylic => rf_ui::look::Material::Acrylic,
+            WindowMaterial::Solid => rf_ui::look::Material::Solid,
+            WindowMaterial::Glass => rf_ui::look::Material::Glass,
+        };
+        rf_ui::Theme {
+            dark: self.dark,
+            material: rf_mat,
+            card: self.card_bg,
+            text: self.text,
+            text_secondary: self.text_secondary,
+            border: self.border,
+            accent: self.accent,
+            font_family: gpui::SharedString::from(self.font_family.clone()),
+            animations: || true,
+        }
+    }
 }
 
 pub fn window_background_for(material: WindowMaterial) -> WindowBackgroundAppearance {
