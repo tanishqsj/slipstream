@@ -9,7 +9,8 @@ use dm_bridge::BridgeCommand;
 use dm_core::{
     AddDownloadRequest, AppSettings, DownloadItem, DownloadStatus, EngineSnapshot, FileCategory,
     HotSwapRequest, Locale, LookColors, LookConfig, QueueFilter, SpeedLimit, Strings,
-    TorrentTree, WindowMaterial,
+    TorrentCategory, TorrentSearchResult, TorrentSort, TorrentTree, WindowMaterial,
+    sort_search_results,
 };
 
 use crate::engine::{EngineCommand, EngineHandle};
@@ -21,6 +22,14 @@ pub struct TorrentPreview {
     pub name: String,
     pub base64: String,
     pub tree: TorrentTree,
+    pub error: Option<String>,
+}
+
+/// Completed torrent search response returned off-thread from Internet Archive / Torznab.
+#[derive(Clone, Debug)]
+pub struct TorrentSearchOutcome {
+    pub query: String,
+    pub results: Vec<TorrentSearchResult>,
     pub error: Option<String>,
 }
 
@@ -51,6 +60,7 @@ pub enum ActiveModal {
     AddUrl { shrink_in_place: bool, verify_sha256: bool, error: Option<String> },
     HotSwap { id: String, name: String, error: Option<String> },
     TorrentPicker { name: String, base64: String, tree: TorrentTree, error: Option<String> },
+    TorrentSearch,
     Options { tab: OptionsTab },
     Shortcuts,
     About,
@@ -71,12 +81,19 @@ pub struct AppState {
     pub inspector_open: bool,
     pub open_menu: Option<MenuId>,
     pub modal: ActiveModal,
+    pub tor_category: TorrentCategory,
+    pub tor_sort: TorrentSort,
+    pub tor_loading: bool,
+    pub tor_results: Vec<TorrentSearchResult>,
+    pub tor_error: Option<String>,
+    pub tor_last_query: String,
     pub engine: EngineHandle,
     pub stream_info: Arc<Mutex<Option<(u16, String)>>>,
     pub snapshot_rx: Receiver<EngineSnapshot>,
     pub bridge_rx: Receiver<BridgeCommand>,
     pub look_rx: Receiver<LookConfig>,
     pub torrent_rx: Receiver<TorrentPreview>,
+    pub torrent_search_rx: Receiver<TorrentSearchOutcome>,
 }
 
 impl AppState {
@@ -91,6 +108,7 @@ impl AppState {
         bridge_rx: Receiver<BridgeCommand>,
         look_rx: Receiver<LookConfig>,
         torrent_rx: Receiver<TorrentPreview>,
+        torrent_search_rx: Receiver<TorrentSearchOutcome>,
         engine: EngineHandle,
     ) -> Self {
         let mut effective = look.clone();
@@ -116,12 +134,19 @@ impl AppState {
             inspector_open: true,
             open_menu: None,
             modal: ActiveModal::None,
+            tor_category: TorrentCategory::All,
+            tor_sort: TorrentSort::Relevance,
+            tor_loading: false,
+            tor_results: Vec::new(),
+            tor_error: None,
+            tor_last_query: String::new(),
             engine,
             stream_info,
             snapshot_rx,
             bridge_rx,
             look_rx,
             torrent_rx,
+            torrent_search_rx,
         }
     }
 
@@ -205,6 +230,32 @@ impl AppState {
     pub fn open_options(&mut self, tab: OptionsTab) {
         self.open_menu = None;
         self.modal = ActiveModal::Options { tab };
+    }
+
+    pub fn open_torrent_search(&mut self) {
+        self.open_menu = None;
+        self.modal = ActiveModal::TorrentSearch;
+        if self.tor_results.is_empty() && !self.tor_loading {
+            self.trigger_torrent_search(self.tor_last_query.clone());
+        }
+    }
+
+    pub fn trigger_torrent_search(&mut self, query: String) {
+        let q = query.trim().to_string();
+        self.tor_last_query = q.clone();
+        self.tor_loading = true;
+        self.tor_error = None;
+        self.engine.send(EngineCommand::SearchTorrents {
+            query: q,
+            category: self.tor_category,
+            torznab_url: self.settings.torznab_url.clone(),
+            torznab_api_key: self.settings.torznab_api_key.clone(),
+        });
+    }
+
+    pub fn set_torrent_sort(&mut self, sort: TorrentSort) {
+        self.tor_sort = sort;
+        sort_search_results(&mut self.tor_results, sort);
     }
 
     pub fn submit_add_url(

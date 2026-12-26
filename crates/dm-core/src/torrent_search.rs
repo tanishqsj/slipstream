@@ -1,0 +1,535 @@
+//! TorrDroid-style torrent search model, query builders, and parsers:
+//! - Built-in legal default: **Internet Archive** (`archive.org/advancedsearch.php` JSON API)
+//!   returning real `_archive.torrent` files that open directly in Slipstream's folder-tree picker.
+//! - Optional user-configured **Torznab** (Prowlarr / Jackett / self-hosted) RSS XML indexer.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// TorrDroid-style torrent search categories.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TorrentCategory {
+    #[default]
+    All,
+    Audio,
+    Video,
+    Ebook,
+    Software,
+    Game,
+}
+
+impl TorrentCategory {
+    pub const ALL_TABS: [Self; 6] = [
+        Self::All,
+        Self::Audio,
+        Self::Video,
+        Self::Ebook,
+        Self::Software,
+        Self::Game,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Audio => "Audio",
+            Self::Video => "Video",
+            Self::Ebook => "Ebook",
+            Self::Software => "Software",
+            Self::Game => "Game",
+        }
+    }
+
+    /// Internet Archive `mediatype` filter combined with `format:"Archive BitTorrent"`.
+    pub fn archive_org_clause(self) -> &'static str {
+        match self {
+            Self::All => "(mediatype:audio OR mediatype:movies OR mediatype:texts OR mediatype:software)",
+            Self::Audio => "mediatype:audio",
+            Self::Video => "mediatype:movies",
+            Self::Ebook => "mediatype:texts",
+            Self::Software => "mediatype:software",
+            Self::Game => "mediatype:software AND (subject:game OR subject:games OR title:game)",
+        }
+    }
+
+    /// Standard Newznab/Torznab numeric category codes.
+    pub fn torznab_cats(self) -> &'static str {
+        match self {
+            Self::All => "",
+            Self::Audio => "3000",
+            Self::Video => "2000",
+            Self::Ebook => "7000",
+            Self::Software => "4000",
+            Self::Game => "1000,4050",
+        }
+    }
+
+    fn from_torznab_code(code: u32, fallback: Self) -> Self {
+        match code / 1000 {
+            1 => Self::Game,
+            2 | 5 => Self::Video,
+            3 => Self::Audio,
+            4 => {
+                if code == 4050 {
+                    Self::Game
+                } else {
+                    Self::Software
+                }
+            }
+            7 => Self::Ebook,
+            _ => fallback,
+        }
+    }
+}
+
+/// Result sort modes for Torrent Search.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TorrentSort {
+    #[default]
+    Relevance,
+    Size,
+    Seeders,
+}
+
+impl TorrentSort {
+    pub const ALL: [Self; 3] = [Self::Relevance, Self::Size, Self::Seeders];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Relevance => "Relevance",
+            Self::Size => "Size",
+            Self::Seeders => "Seeders",
+        }
+    }
+}
+
+/// Normalized result returned by Internet Archive or a user-configured Torznab indexer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TorrentSearchResult {
+    pub title: String,
+    pub category: TorrentCategory,
+    pub source: String,
+    pub size_bytes: u64,
+    pub seeders: Option<u32>,
+    pub leechers: Option<u32>,
+    pub creator: Option<String>,
+    /// Either a direct `.torrent` URL or a `magnet:?` URI.
+    pub download_url: String,
+    pub is_magnet: bool,
+}
+
+/// RFC 3986 percent-encoder for query parameters (zero external dependency).
+pub fn url_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() * 2);
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            other => {
+                out.push('%');
+                out.push(hex_upper(other >> 4));
+                out.push(hex_upper(other & 0x0f));
+            }
+        }
+    }
+    out
+}
+
+fn hex_upper(n: u8) -> char {
+    match n {
+        0..=9 => (b'0' + n) as char,
+        10..=15 => (b'A' + (n - 10)) as char,
+        _ => '0',
+    }
+}
+
+/// Builds the public Internet Archive JSON search URL filtered to items with `.torrent` archives.
+pub fn build_archive_org_search_url(query: &str, category: TorrentCategory, rows: usize) -> String {
+    let trimmed = query.trim();
+    let q = if trimmed.is_empty() {
+        format!("{} AND format:\"Archive BitTorrent\"", category.archive_org_clause())
+    } else {
+        // Strip Lucene quote/paren chars so arbitrary user input never breaks the query grammar.
+        let safe: String = trimmed
+            .chars()
+            .filter(|c| !matches!(c, '"' | '(' | ')' | '{' | '}' | '[' | ']'))
+            .collect();
+        format!(
+            "({}) AND {} AND format:\"Archive BitTorrent\"",
+            safe.trim(),
+            category.archive_org_clause()
+        )
+    };
+    let sort_param = if trimmed.is_empty() {
+        "&sort[]=downloads+desc"
+    } else {
+        ""
+    };
+    format!(
+        "https://archive.org/advancedsearch.php?q={}{sort_param}&fl[]=identifier&fl[]=title&fl[]=mediatype&fl[]=item_size&fl[]=creator&fl[]=downloads&output=json&rows={rows}&page=1",
+        url_encode(&q)
+    )
+}
+
+/// Parses JSON returned by `archive.org/advancedsearch.php`.
+pub fn parse_archive_org_response(
+    json_text: &str,
+    fallback_cat: TorrentCategory,
+) -> Result<Vec<TorrentSearchResult>, String> {
+    let root: Value =
+        serde_json::from_str(json_text).map_err(|e| format!("invalid archive.org JSON: {e}"))?;
+    let docs = root
+        .pointer("/response/docs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "archive.org response missing docs array".to_string())?;
+
+    let mut out = Vec::with_capacity(docs.len());
+    for doc in docs {
+        let Some(identifier) = doc
+            .get("identifier")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let title = doc
+            .get("title")
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .or_else(|| v.as_array().and_then(|a| a.first()).and_then(Value::as_str).map(str::to_string))
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| identifier.to_string());
+        let mediatype = doc
+            .get("mediatype")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let category = match mediatype {
+            "audio" => TorrentCategory::Audio,
+            "movies" => TorrentCategory::Video,
+            "texts" => TorrentCategory::Ebook,
+            "software" => {
+                if fallback_cat == TorrentCategory::Game
+                    || title.to_ascii_lowercase().contains("game")
+                {
+                    TorrentCategory::Game
+                } else {
+                    TorrentCategory::Software
+                }
+            }
+            _ => fallback_cat,
+        };
+        let size_bytes = doc
+            .get("item_size")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            .unwrap_or(0);
+        let creator = doc.get("creator").and_then(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .or_else(|| v.as_array().and_then(|a| a.first()).and_then(Value::as_str).map(str::to_string))
+        });
+        let download_url = format!(
+            "https://archive.org/download/{identifier}/{identifier}_archive.torrent"
+        );
+        out.push(TorrentSearchResult {
+            title,
+            category,
+            source: "Internet Archive".to_string(),
+            size_bytes,
+            seeders: None,
+            leechers: None,
+            creator,
+            download_url,
+            is_magnet: false,
+        });
+    }
+    Ok(out)
+}
+
+/// Builds a standard Torznab `t=search` URL for a user-configured Prowlarr/Jackett endpoint.
+pub fn build_torznab_search_url(
+    base_url: &str,
+    api_key: &str,
+    query: &str,
+    category: TorrentCategory,
+) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let endpoint = if trimmed.contains("t=") || trimmed.ends_with("/api") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/api")
+    };
+    let sep = if endpoint.contains('?') { '&' } else { '?' };
+    let mut url = format!("{endpoint}{sep}t=search&q={}", url_encode(query.trim()));
+    let cats = category.torznab_cats();
+    if !cats.is_empty() {
+        url.push_str("&cat=");
+        url.push_str(cats);
+    }
+    let key = api_key.trim();
+    if !key.is_empty() {
+        url.push_str("&apikey=");
+        url.push_str(&url_encode(key));
+    }
+    url
+}
+
+/// Parses Torznab RSS 2.0 XML `<item>` entries without pulling in an external XML crate.
+pub fn parse_torznab_rss(xml: &str, fallback_cat: TorrentCategory) -> Vec<TorrentSearchResult> {
+    let mut results = Vec::new();
+    let mut cursor = xml;
+    while let Some(item_start) = cursor.find("<item") {
+        let rest = &cursor[item_start..];
+        let Some(open_end) = rest.find('>') else {
+            break;
+        };
+        let after_open = &rest[open_end + 1..];
+        let Some(item_end) = after_open.find("</item>") else {
+            break;
+        };
+        let body = &after_open[..item_end];
+        cursor = &after_open[item_end + 7..];
+
+        let title = extract_tag_text(body, "title").unwrap_or_default();
+        if title.is_empty() {
+            continue;
+        }
+        let link = extract_tag_text(body, "link").unwrap_or_default();
+        let mut size_bytes = extract_tag_text(body, "size")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let mut enclosure_url = String::new();
+        if let Some(enc) = find_tag_attrs(body, "enclosure") {
+            if let Some(u) = extract_attr(enc, "url") {
+                enclosure_url = u;
+            }
+            if size_bytes == 0
+                && let Some(len) = extract_attr(enc, "length").and_then(|s| s.parse::<u64>().ok())
+            {
+                size_bytes = len;
+            }
+        }
+
+        let mut magnet = String::new();
+        let mut seeders: Option<u32> = None;
+        let mut peers: Option<u32> = None;
+        let mut category = fallback_cat;
+
+        let mut scan = body;
+        while let Some(idx) = scan.find("torznab:attr") {
+            let chunk = &scan[idx..];
+            let Some(end) = chunk.find('>') else {
+                break;
+            };
+            let attrs = &chunk[..end];
+            scan = &chunk[end + 1..];
+            let name = extract_attr(attrs, "name").unwrap_or_default();
+            let val = extract_attr(attrs, "value").unwrap_or_default();
+            match name.as_str() {
+                "magneturl" if val.to_ascii_lowercase().starts_with("magnet:?") => {
+                    magnet = val;
+                }
+                "seeders" => seeders = val.parse::<u32>().ok(),
+                "peers" => peers = val.parse::<u32>().ok(),
+                "size" if size_bytes == 0 => {
+                    size_bytes = val.parse::<u64>().unwrap_or(0);
+                }
+                "category" => {
+                    if let Ok(code) = val.parse::<u32>() {
+                        category = TorrentCategory::from_torznab_code(code, fallback_cat);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let download_url = if !magnet.is_empty() {
+            magnet
+        } else if !enclosure_url.is_empty() {
+            enclosure_url
+        } else {
+            link
+        };
+        if download_url.is_empty() {
+            continue;
+        }
+        let is_magnet = download_url.to_ascii_lowercase().starts_with("magnet:?");
+        let leechers = match (peers, seeders) {
+            (Some(p), Some(s)) => Some(p.saturating_sub(s)),
+            _ => None,
+        };
+
+        results.push(TorrentSearchResult {
+            title,
+            category,
+            source: "Torznab".to_string(),
+            size_bytes,
+            seeders,
+            leechers,
+            creator: None,
+            download_url,
+            is_magnet,
+        });
+    }
+    results
+}
+
+fn extract_tag_text(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)?;
+    let after = &xml[start + open.len()..];
+    // Reject partial tag-name prefix matches (`<title2>`).
+    if let Some(first) = after.chars().next()
+        && !matches!(first, '>' | ' ' | '\t' | '\r' | '\n')
+    {
+        return None;
+    }
+    let gt = after.find('>')?;
+    let content_start = &after[gt + 1..];
+    let end = content_start.find(&close)?;
+    let raw = content_start[..end].trim();
+    if let Some(cdata) = raw
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+    {
+        return Some(cdata.to_string());
+    }
+    Some(xml_unescape(raw))
+}
+
+fn find_tag_attrs<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}");
+    let start = xml.find(&open)?;
+    let after = &xml[start + open.len()..];
+    let end = after.find('>')?;
+    Some(&after[..end])
+}
+
+fn extract_attr(attrs: &str, name: &str) -> Option<String> {
+    let needle_dq = format!("{name}=\"");
+    if let Some(i) = attrs.find(&needle_dq) {
+        let rest = &attrs[i + needle_dq.len()..];
+        let end = rest.find('"')?;
+        return Some(xml_unescape(&rest[..end]));
+    }
+    let needle_sq = format!("{name}='");
+    if let Some(i) = attrs.find(&needle_sq) {
+        let rest = &attrs[i + needle_sq.len()..];
+        let end = rest.find('\'')?;
+        return Some(xml_unescape(&rest[..end]));
+    }
+    None
+}
+
+fn xml_unescape(s: &str) -> String {
+    let mut out = s
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'");
+    if out.contains("&#39;") {
+        out = out.replace("&#39;", "'");
+    }
+    out
+}
+
+/// Sorts search results in place according to user's selected sort chip.
+pub fn sort_search_results(results: &mut [TorrentSearchResult], sort: TorrentSort) {
+    match sort {
+        TorrentSort::Relevance => {}
+        TorrentSort::Size => results.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes)),
+        TorrentSort::Seeders => results.sort_by(|a, b| {
+            b.seeders
+                .unwrap_or(0)
+                .cmp(&a.seeders.unwrap_or(0))
+                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_and_parses_archive_org_json() {
+        let url = build_archive_org_search_url("ubuntu linux", TorrentCategory::Software, 40);
+        assert!(url.contains("archive.org/advancedsearch.php"));
+        assert!(url.contains("mediatype%3Asoftware"));
+
+        let sample = r#"{
+            "response": {
+                "docs": [
+                    {
+                        "identifier": "big-buck-bunny",
+                        "title": "Big Buck Bunny",
+                        "mediatype": "movies",
+                        "item_size": "276134947",
+                        "creator": ["Blender Foundation"]
+                    },
+                    {
+                        "identifier": "dos-classics",
+                        "title": "Classic DOS Game Pack",
+                        "mediatype": "software",
+                        "item_size": 102400
+                    }
+                ]
+            }
+        }"#;
+        let items = parse_archive_org_response(sample, TorrentCategory::All).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].category, TorrentCategory::Video);
+        assert_eq!(items[0].size_bytes, 276_134_947);
+        assert_eq!(items[0].creator.as_deref(), Some("Blender Foundation"));
+        assert_eq!(
+            items[0].download_url,
+            "https://archive.org/download/big-buck-bunny/big-buck-bunny_archive.torrent"
+        );
+        assert_eq!(items[1].category, TorrentCategory::Game);
+    }
+
+    #[test]
+    fn parses_torznab_rss_and_sorts() {
+        let xml = r#"
+        <rss><channel>
+          <item>
+            <title><![CDATA[Libre Audio &amp; Sounds]]></title>
+            <enclosure url="https://idx.local/get/1.torrent" length="50000" type="application/x-bittorrent" />
+            <torznab:attr name="seeders" value="12" />
+            <torznab:attr name="peers" value="15" />
+            <torznab:attr name="category" value="3000" />
+          </item>
+          <item>
+            <title>Open Source ISO</title>
+            <enclosure url="https://idx.local/get/2.torrent" length="900000" />
+            <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:abc&amp;dn=OpenISO" />
+            <torznab:attr name="seeders" value="80" />
+            <torznab:attr name="peers" value="90" />
+            <torznab:attr name="category" value="4000" />
+          </item>
+        </channel></rss>"#;
+        let mut items = parse_torznab_rss(xml, TorrentCategory::All);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].category, TorrentCategory::Audio);
+        assert_eq!(items[0].seeders, Some(12));
+        assert_eq!(items[0].leechers, Some(3));
+        assert!(!items[0].is_magnet);
+        assert!(items[1].is_magnet);
+        assert_eq!(items[1].download_url, "magnet:?xt=urn:btih:abc&dn=OpenISO");
+
+        sort_search_results(&mut items, TorrentSort::Seeders);
+        assert_eq!(items[0].title, "Open Source ISO");
+    }
+
+    #[test]
+    fn builds_torznab_url_cleanly() {
+        let u = build_torznab_search_url("http://127.0.0.1:9117/", "secret", "linux iso", TorrentCategory::Software);
+        assert_eq!(u, "http://127.0.0.1:9117/api?t=search&q=linux+iso&cat=4000&apikey=secret");
+    }
+}

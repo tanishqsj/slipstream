@@ -145,7 +145,9 @@ fn tasks_menu(p: &ThemePalette, state: Entity<AppState>, inputs: InputBundle) ->
     let s1 = state.clone();
     let i1 = inputs.clone();
     let s2 = state.clone();
-    let i2 = inputs;
+    let i2 = inputs.clone();
+    let s_tor = state.clone();
+    let i_tor = inputs;
     let s3 = state.clone();
     let s4 = state.clone();
     let s5 = state.clone();
@@ -172,39 +174,41 @@ fn tasks_menu(p: &ThemePalette, state: Entity<AppState>, inputs: InputBundle) ->
             });
             i2.focus_palette(window, cx);
         }))
+        .child(menu_item("m-tor-search", "Search torrents…", Some(IconName::Magnet), Some("Ctrl+F"), None, p, move |_, window, cx| {
+            s_tor.update(cx, |st, cx| {
+                st.open_torrent_search();
+                cx.notify();
+            });
+            i_tor.focus_tor_query(window, cx);
+        }))
         .child(menu_divider(p))
         .child(menu_item("m-res-all", "Resume all downloads", Some(IconName::Play), None, None, p, move |_, _, cx| {
             s3.update(cx, |st, cx| {
                 st.engine.send(EngineCommand::ResumeAll);
-                st.open_menu = None;
                 cx.notify();
             });
         }))
         .child(menu_item("m-pau-all", "Pause all downloads", Some(IconName::Pause), None, None, p, move |_, _, cx| {
             s4.update(cx, |st, cx| {
                 st.engine.send(EngineCommand::PauseAll);
-                st.open_menu = None;
                 cx.notify();
             });
         }))
         .child(menu_item("m-rm-done", "Delete all completed", Some(IconName::Trash), None, None, p, move |_, _, cx| {
             s5.update(cx, |st, cx| {
                 st.remove_completed();
-                st.open_menu = None;
                 cx.notify();
             });
         }))
         .child(menu_item("m-purge", "Purge stopped results", Some(IconName::CircleAlert), None, None, p, move |_, _, cx| {
             s_purge.update(cx, |st, cx| {
                 st.engine.send(EngineCommand::PurgeStopped);
-                st.open_menu = None;
                 cx.notify();
             });
         }))
         .child(menu_item("m-save-sess", "Save aria2 session now", Some(IconName::Check), None, None, p, move |_, _, cx| {
             s_save.update(cx, |st, cx| {
                 st.engine.send(EngineCommand::SaveSession);
-                st.open_menu = None;
                 cx.notify();
             });
         }))
@@ -228,7 +232,6 @@ fn file_menu(p: &ThemePalette, state: Entity<AppState>, inputs: InputBundle) -> 
                 if let Some(it) = st.selected_item() {
                     st.engine.send(EngineCommand::OpenFile(it.dest_path()));
                 }
-                st.open_menu = None;
                 cx.notify();
             });
         }))
@@ -239,7 +242,6 @@ fn file_menu(p: &ThemePalette, state: Entity<AppState>, inputs: InputBundle) -> 
                     .map(|i| i.dest_path())
                     .unwrap_or_else(|| st.settings.default_download_dir.clone());
                 st.engine.send(EngineCommand::OpenFolder(target));
-                st.open_menu = None;
                 cx.notify();
             });
         }))
@@ -265,7 +267,6 @@ fn file_menu(p: &ThemePalette, state: Entity<AppState>, inputs: InputBundle) -> 
                     st.engine.send(EngineCommand::Remove { id, gid });
                     st.selected_id = None;
                 }
-                st.open_menu = None;
                 cx.notify();
             });
         }))
@@ -291,14 +292,12 @@ fn downloads_menu(p: &ThemePalette, state: Entity<AppState>, cfg: &AppSettings) 
         .child(menu_item("d-res", "Resume all", Some(IconName::Play), None, None, p, move |_, _, cx| {
             s_res.update(cx, |st, cx| {
                 st.engine.send(EngineCommand::ResumeAll);
-                st.open_menu = None;
                 cx.notify();
             });
         }))
         .child(menu_item("d-pau", "Pause all", Some(IconName::Pause), None, None, p, move |_, _, cx| {
             s_pau.update(cx, |st, cx| {
                 st.engine.send(EngineCommand::PauseAll);
-                st.open_menu = None;
                 cx.notify();
             });
         }))
@@ -314,35 +313,30 @@ fn downloads_menu(p: &ThemePalette, state: Entity<AppState>, cfg: &AppSettings) 
         .child(menu_item("d-l0", "Unlimited", None, None, Some(cfg.speed_limit_bps == 0), p, move |_, _, cx| {
             s_l0.update(cx, |st, cx| {
                 st.set_speed_limit_bps(0);
-                st.open_menu = None;
                 cx.notify();
             });
         }))
         .child(menu_item("d-l1", "1 MiB/s", None, None, Some(cfg.speed_limit_bps == 1_048_576), p, move |_, _, cx| {
             s_l1.update(cx, |st, cx| {
                 st.set_speed_limit_bps(1_048_576);
-                st.open_menu = None;
                 cx.notify();
             });
         }))
         .child(menu_item("d-l2", "5 MiB/s", None, None, Some(cfg.speed_limit_bps == 5 * 1_048_576), p, move |_, _, cx| {
             s_l2.update(cx, |st, cx| {
                 st.set_speed_limit_bps(5 * 1_048_576);
-                st.open_menu = None;
                 cx.notify();
             });
         }))
         .child(menu_item("d-l3", "10 MiB/s", None, None, Some(cfg.speed_limit_bps == 10 * 1_048_576), p, move |_, _, cx| {
             s_l3.update(cx, |st, cx| {
                 st.set_speed_limit_bps(10 * 1_048_576);
-                st.open_menu = None;
                 cx.notify();
             });
         }))
         .child(menu_item("d-l4", "25 MiB/s", None, None, Some(cfg.speed_limit_bps == 25 * 1_048_576), p, move |_, _, cx| {
             s_l4.update(cx, |st, cx| {
                 st.set_speed_limit_bps(25 * 1_048_576);
-                st.open_menu = None;
                 cx.notify();
             });
         }))
@@ -351,7 +345,6 @@ fn downloads_menu(p: &ThemePalette, state: Entity<AppState>, cfg: &AppSettings) 
             s_sleep.update(cx, |st, cx| {
                 st.settings.block_sleep = !st.settings.block_sleep;
                 st.persist_settings();
-                st.open_menu = None;
                 cx.notify();
             });
         }))
@@ -373,7 +366,6 @@ fn view_menu(p: &ThemePalette, state: Entity<AppState>, cfg: &AppSettings, inspe
             s1.update(cx, |st, cx| {
                 st.settings.show_toolbar = !st.settings.show_toolbar;
                 st.persist_settings();
-                st.open_menu = None;
                 cx.notify();
             });
         }))
@@ -381,14 +373,12 @@ fn view_menu(p: &ThemePalette, state: Entity<AppState>, cfg: &AppSettings, inspe
             s2.update(cx, |st, cx| {
                 st.settings.show_sidebar = !st.settings.show_sidebar;
                 st.persist_settings();
-                st.open_menu = None;
                 cx.notify();
             });
         }))
         .child(menu_item("v-insp", "Show inspector", None, Some("Space"), Some(inspector_open), p, move |_, _, cx| {
             s3.update(cx, |st, cx| {
                 st.inspector_open = !st.inspector_open;
-                st.open_menu = None;
                 cx.notify();
             });
         }))
@@ -396,7 +386,6 @@ fn view_menu(p: &ThemePalette, state: Entity<AppState>, cfg: &AppSettings, inspe
             s4.update(cx, |st, cx| {
                 st.settings.show_status_bar = !st.settings.show_status_bar;
                 st.persist_settings();
-                st.open_menu = None;
                 cx.notify();
             });
         }))
@@ -404,7 +393,6 @@ fn view_menu(p: &ThemePalette, state: Entity<AppState>, cfg: &AppSettings, inspe
             s5.update(cx, |st, cx| {
                 st.settings.compact_rows = !st.settings.compact_rows;
                 st.persist_settings();
-                st.open_menu = None;
                 cx.notify();
             });
         }))
@@ -413,7 +401,6 @@ fn view_menu(p: &ThemePalette, state: Entity<AppState>, cfg: &AppSettings, inspe
             s6.update(cx, |st, cx| {
                 st.settings.col_size = !st.settings.col_size;
                 st.persist_settings();
-                st.open_menu = None;
                 cx.notify();
             });
         }))
@@ -421,7 +408,6 @@ fn view_menu(p: &ThemePalette, state: Entity<AppState>, cfg: &AppSettings, inspe
             s7.update(cx, |st, cx| {
                 st.settings.col_speed = !st.settings.col_speed;
                 st.persist_settings();
-                st.open_menu = None;
                 cx.notify();
             });
         }))
@@ -429,7 +415,6 @@ fn view_menu(p: &ThemePalette, state: Entity<AppState>, cfg: &AppSettings, inspe
             s8.update(cx, |st, cx| {
                 st.settings.col_eta = !st.settings.col_eta;
                 st.persist_settings();
-                st.open_menu = None;
                 cx.notify();
             });
         }))
@@ -459,14 +444,12 @@ fn options_menu(p: &ThemePalette, state: Entity<AppState>, inputs: InputBundle) 
         .child(menu_item("o-reg", "Register browser host", Some(IconName::Globe), None, None, p, move |_, _, cx| {
             s_reg.update(cx, |st, cx| {
                 st.engine.send(EngineCommand::RegisterBrowserHost);
-                st.open_menu = None;
                 cx.notify();
             });
         }))
         .child(menu_item("o-unreg", "Unregister browser host", Some(IconName::X), None, None, p, move |_, _, cx| {
             s_unreg.update(cx, |st, cx| {
                 st.engine.send(EngineCommand::UnregisterBrowserHost);
-                st.open_menu = None;
                 cx.notify();
             });
         }))

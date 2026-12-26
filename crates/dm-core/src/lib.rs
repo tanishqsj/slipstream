@@ -7,6 +7,7 @@ pub mod look;
 pub mod models;
 pub mod motion;
 pub mod ring_buffer;
+pub mod torrent_search;
 pub mod torrent_tree;
 
 pub use bitfield::{HEATMAP_BUCKETS, SegmentRange, bitfield_to_hd_map, decode_bitfield, hex_to_buckets};
@@ -22,6 +23,11 @@ pub use models::{
 };
 pub use motion::{MotionPreset, RectSpring, Spring};
 pub use ring_buffer::{SPARKLINE_SAMPLES, SpeedRingBuffer};
+pub use torrent_search::{
+    TorrentCategory, TorrentSearchResult, TorrentSort, build_archive_org_search_url,
+    build_torznab_search_url, parse_archive_org_response, parse_torznab_rss, sort_search_results,
+    url_encode,
+};
 pub use torrent_tree::{
     TorrentMark, TorrentMetadata, TorrentNode, TorrentTree, base64_encode, hd_stream_path,
     is_streamable_media, media_content_type, parse_byte_range, parse_torrent_metadata,

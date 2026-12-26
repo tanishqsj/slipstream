@@ -474,6 +474,9 @@ pub struct AppSettings {
     pub seed_ratio: String,
     pub seed_time_mins: u32,
     pub register_torrents: bool,
+    // Optional user-configured Torznab (Prowlarr / Jackett) indexer
+    pub torznab_url: String,
+    pub torznab_api_key: String,
 }
 
 impl Default for AppSettings {
@@ -513,6 +516,8 @@ impl Default for AppSettings {
             seed_ratio: "0.0".to_string(),
             seed_time_mins: 0,
             register_torrents: false,
+            torznab_url: String::new(),
+            torznab_api_key: String::new(),
         }
     }
 }

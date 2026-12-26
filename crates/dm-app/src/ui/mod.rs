@@ -4,6 +4,7 @@
 
 pub mod menus;
 pub mod modals;
+pub mod torrent_search;
 pub mod torrent_tree;
 pub mod widgets;
 
@@ -29,7 +30,7 @@ use crate::engine::EngineCommand;
 use crate::state::{ActiveModal, AppState, OptionsTab};
 use crate::theme::ThemePalette;
 use crate::ui::menus::{render_menu_bar, render_menu_dropdown};
-use crate::ui::modals::render_modal;
+use crate::ui::modals::{TorrentSearchSnapshot, render_modal};
 use crate::ui::widgets::{
     badge, button, chunk_heatmap, glass_lens_probe, h_flex, key_chip, metric_col,
     molten_segment_bar, piece_map_bar, progress_bar, row_icon_btn, searching_bar, selection_pill,
@@ -81,6 +82,9 @@ pub struct InputBundle {
     pub opt_dir: Entity<InputState>,
     pub opt_ua: Entity<InputState>,
     pub opt_proxy: Entity<InputState>,
+    pub tor_query: Entity<InputState>,
+    pub opt_torznab_url: Entity<InputState>,
+    pub opt_torznab_key: Entity<InputState>,
 }
 
 impl InputBundle {
@@ -96,13 +100,21 @@ impl InputBundle {
         self.swap_url.read(cx).focus_handle(cx).focus(window, cx);
     }
 
+    pub fn focus_tor_query(&self, window: &mut Window, cx: &mut gpui::App) {
+        self.tor_query.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
     pub fn sync_from_settings(&self, cfg: &AppSettings, window: &mut Window, cx: &mut gpui::App) {
         let dir = cfg.default_download_dir.display().to_string();
         let ua = cfg.user_agent.clone();
         let proxy = cfg.proxy_url.clone();
+        let tz_url = cfg.torznab_url.clone();
+        let tz_key = cfg.torznab_api_key.clone();
         self.opt_dir.update(cx, |inp, cx| inp.set_value(dir, window, cx));
         self.opt_ua.update(cx, |inp, cx| inp.set_value(ua, window, cx));
         self.opt_proxy.update(cx, |inp, cx| inp.set_value(proxy, window, cx));
+        self.opt_torznab_url.update(cx, |inp, cx| inp.set_value(tz_url, window, cx));
+        self.opt_torznab_key.update(cx, |inp, cx| inp.set_value(tz_key, window, cx));
     }
 }
 
@@ -152,6 +164,9 @@ impl SlipstreamWindow {
             opt_dir: cx.new(|cx| InputState::new(window, cx).placeholder("C:\\Downloads")),
             opt_ua: cx.new(|cx| InputState::new(window, cx).placeholder("Default aria2c User-Agent")),
             opt_proxy: cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:7890 or socks5://…")),
+            tor_query: cx.new(|cx| InputState::new(window, cx).placeholder("Search audio, video, ebooks, software, games…")),
+            opt_torznab_url: cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:9117/api/v2.0/indexers/all/results/torznab")),
+            opt_torznab_key: cx.new(|cx| InputState::new(window, cx).placeholder("Torznab API key (optional)")),
         };
 
         if let Some(url) = initial_add_url.filter(|u| !u.is_empty()) {
@@ -222,6 +237,17 @@ impl SlipstreamWindow {
                     this.inputs.add_name.update(cx, |inp, cx| inp.set_value("", window, cx));
                     this.inputs.add_sha.update(cx, |inp, cx| inp.set_value("", window, cx));
                 }
+            }
+        }));
+
+        // Enter inside Torrent Search triggers search immediately.
+        subs.push(cx.subscribe_in(&inputs.tor_query, window, |this, entity, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                let q = entity.read(cx).value().to_string();
+                this.state.update(cx, |st, cx| {
+                    st.trigger_torrent_search(q);
+                    cx.notify();
+                });
             }
         }));
 
@@ -308,6 +334,14 @@ impl SlipstreamWindow {
                                 error: None,
                             };
                         }
+                        changed = true;
+                    }
+                    while let Ok(outcome) = st.torrent_search_rx.try_recv() {
+                        st.tor_loading = false;
+                        st.tor_error = outcome.error;
+                        let mut list = outcome.results;
+                        dm_core::sort_search_results(&mut list, st.tor_sort);
+                        st.tor_results = list;
                         changed = true;
                     }
                 });
@@ -408,6 +442,16 @@ impl SlipstreamWindow {
             return;
         }
 
+        if ctrl && key.eq_ignore_ascii_case("f") {
+            self.state.update(cx, |st, cx| {
+                st.open_torrent_search();
+                cx.notify();
+            });
+            self.inputs.focus_tor_query(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
         // Do not hijack Space/Delete while typing inside a modal input.
         if !matches!(self.state.read(cx).modal, ActiveModal::None) {
             return;
@@ -473,6 +517,14 @@ impl Render for SlipstreamWindow {
         let modal = st.modal.clone();
         let selected_id = st.selected_id.clone();
         let selected_item = st.selected_item().cloned();
+        let tor_snapshot = TorrentSearchSnapshot {
+            results: st.tor_results.clone(),
+            category: st.tor_category,
+            sort: st.tor_sort,
+            loading: st.tor_loading,
+            error: st.tor_error.clone(),
+            has_torznab: !cfg.torznab_url.trim().is_empty(),
+        };
         let config_dir_display = st.config_dir.display().to_string();
         let filtered: Vec<_> = st.filtered_items().into_iter().cloned().collect();
         let state_for_list = self.state.clone();
@@ -569,6 +621,8 @@ impl Render for SlipstreamWindow {
             let st_insp = self.state.clone();
             let st_cmd = self.state.clone();
             let i_cmd = self.inputs.clone();
+            let st_tor = self.state.clone();
+            let i_tor = self.inputs.clone();
 
             h_flex()
                 .h(px(40.0))
@@ -585,6 +639,10 @@ impl Render for SlipstreamWindow {
                     }
                     st_add.update(cx, |st, cx| { st.open_add_modal(String::new()); cx.notify(); });
                     i_add.focus_add_url(window, cx);
+                }))
+                .child(toolbar_btn("tb-tor-search", IconName::Magnet, Some("Torrents"), "Search torrents (Ctrl+F)", matches!(modal, ActiveModal::TorrentSearch), true, &p, move |_, window, cx| {
+                    st_tor.update(cx, |st, cx| { st.open_torrent_search(); cx.notify(); });
+                    i_tor.focus_tor_query(window, cx);
                 }))
                 .child(toolbar_btn("tb-res", IconName::Play, Some("Resume"), "Resume selected", false, has_sel && sel_paused, &p, move |_, _, cx| {
                     st_res.update(cx, |st, _| {
@@ -657,7 +715,10 @@ impl Render for SlipstreamWindow {
                 }))
         });
 
+        let st_side_tor = self.state.clone();
+        let i_side_tor = self.inputs.clone();
         let sidebar = cfg.show_sidebar.then(|| {
+            let hover = p.hover;
             v_flex()
                 .w(px(192.0))
                 .h_full()
@@ -667,6 +728,27 @@ impl Render for SlipstreamWindow {
                 .border_r_1()
                 .border_color(p.divider)
                 .bg(p.sidebar_bg)
+                .child(
+                    h_flex()
+                        .id("side-tor-search")
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .gap(px(8.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(p.border)
+                        .bg(p.content_bg)
+                        .cursor_pointer()
+                        .hover(move |el| el.bg(hover))
+                        .text_size(px(p.px_scaled(12.0)))
+                        .text_color(p.text)
+                        .on_click(move |_, window, cx| {
+                            st_side_tor.update(cx, |st, cx| { st.open_torrent_search(); cx.notify(); });
+                            i_side_tor.focus_tor_query(window, cx);
+                        })
+                        .child(Icon::new(IconName::Magnet).size(px(14.0)).text_color(p.accent))
+                        .child("Search Torrents"),
+                )
                 .child(sidebar_section_header(s.queues, &p))
                 .child(queue_row("q-all", s.all, Some(IconName::List), all_n, queue_filter == QueueFilter::All && category_filter.is_none(), glass_on, hwnd, anim_on, &p, self.state.clone(), QueueFilter::All, None))
                 .child(queue_row("q-act", s.active, Some(IconName::ArrowDownToLine), active_n, queue_filter == QueueFilter::Active, glass_on, hwnd, anim_on, &p, self.state.clone(), QueueFilter::Active, None))
@@ -1235,7 +1317,17 @@ impl Render for SlipstreamWindow {
             &cfg,
             inspector_open,
         );
-        let modal_overlay = render_modal(&modal, &p, s, self.state.clone(), self.inputs.clone(), &cfg, linked, &config_dir_display);
+        let modal_overlay = render_modal(
+            &modal,
+            &p,
+            s,
+            self.state.clone(),
+            self.inputs.clone(),
+            &cfg,
+            tor_snapshot,
+            linked,
+            &config_dir_display,
+        );
 
         v_flex()
             .relative()

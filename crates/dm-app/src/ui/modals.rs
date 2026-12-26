@@ -5,7 +5,10 @@
 //! - 5-tab IDM-style **Options Dialog** (`General`, `Connection`, `Post-Process`, `Interface`, `Browser & rustyfiles`)
 //! - Keyboard Shortcuts & About Slipstream dialogs
 
-use dm_core::{MotionPreset, ThemeMode, WindowMaterial, format_speed};
+use dm_core::{
+    MotionPreset, ThemeMode, TorrentCategory, TorrentSearchResult, TorrentSort, WindowMaterial,
+    format_speed,
+};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt, AnyElement, Entity, InteractiveElement, IntoElement, ParentElement,
@@ -22,6 +25,16 @@ use crate::ui::widgets::{
 };
 use crate::ui::{InputBundle, clipboard_text, clipboard_url};
 
+#[derive(Clone)]
+pub struct TorrentSearchSnapshot {
+    pub results: Vec<TorrentSearchResult>,
+    pub category: TorrentCategory,
+    pub sort: TorrentSort,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub has_torznab: bool,
+}
+
 pub fn render_modal(
     modal: &ActiveModal,
     p: &ThemePalette,
@@ -29,6 +42,7 @@ pub fn render_modal(
     state: Entity<AppState>,
     inputs: InputBundle,
     settings_snapshot: &dm_core::AppSettings,
+    torrent_search: TorrentSearchSnapshot,
     linked_to_rustyfiles: bool,
     config_dir_display: &str,
 ) -> Vec<AnyElement> {
@@ -57,6 +71,7 @@ pub fn render_modal(
         ActiveModal::AddUrl { .. } => 2,
         ActiveModal::HotSwap { .. } => 3,
         ActiveModal::TorrentPicker { .. } => 7,
+        ActiveModal::TorrentSearch => 8,
         ActiveModal::Options { .. } => 4,
         ActiveModal::Shortcuts => 5,
         ActiveModal::About => 6,
@@ -86,6 +101,17 @@ pub fn render_modal(
             error.clone(),
             p,
             state,
+        ),
+        ActiveModal::TorrentSearch => crate::ui::torrent_search::render_torrent_search(
+            torrent_search.results,
+            torrent_search.category,
+            torrent_search.sort,
+            torrent_search.loading,
+            torrent_search.error,
+            torrent_search.has_torznab,
+            p,
+            state,
+            inputs,
         ),
         ActiveModal::Options { tab } => render_options(
             *tab,
@@ -869,6 +895,43 @@ fn render_options(
                         });
                     })),
                 )
+                .child(section_label("CUSTOM TORZNAB / PROWLARR / JACKETT INDEXER (OPTIONAL)", p))
+                .child(rf_input_row(
+                    "opt-tz-url",
+                    &inputs.opt_torznab_url,
+                    p,
+                    {
+                        let i = inputs.opt_torznab_url.clone();
+                        move |_, window, cx| {
+                            let clip = clipboard_text(cx);
+                            if !clip.is_empty() {
+                                i.update(cx, |inp, cx| inp.set_value(clip, window, cx));
+                            }
+                        }
+                    },
+                    {
+                        let i = inputs.opt_torznab_url.clone();
+                        move |_, window, cx| i.update(cx, |inp, cx| inp.set_value("", window, cx))
+                    },
+                ))
+                .child(rf_input_row(
+                    "opt-tz-key",
+                    &inputs.opt_torznab_key,
+                    p,
+                    {
+                        let i = inputs.opt_torznab_key.clone();
+                        move |_, window, cx| {
+                            let clip = clipboard_text(cx);
+                            if !clip.is_empty() {
+                                i.update(cx, |inp, cx| inp.set_value(clip, window, cx));
+                            }
+                        }
+                    },
+                    {
+                        let i = inputs.opt_torznab_key.clone();
+                        move |_, window, cx| i.update(cx, |inp, cx| inp.set_value("", window, cx))
+                    },
+                ))
                 .into_any_element()
         }
     };
@@ -877,6 +940,8 @@ fn render_options(
     let i_dir_save = inputs.opt_dir;
     let i_ua_save = inputs.opt_ua;
     let i_px_save = inputs.opt_proxy;
+    let i_tz_url_save = inputs.opt_torznab_url;
+    let i_tz_key_save = inputs.opt_torznab_key;
     let st_done = state;
 
     v_flex()
@@ -911,12 +976,16 @@ fn render_options(
                     let dir_str = i_dir_save.read(cx).value().to_string();
                     let ua_str = i_ua_save.read(cx).value().to_string();
                     let px_str = i_px_save.read(cx).value().to_string();
+                    let tz_url_str = i_tz_url_save.read(cx).value().to_string();
+                    let tz_key_str = i_tz_key_save.read(cx).value().to_string();
                     st_save.update(cx, |st, cx| {
                         if !dir_str.trim().is_empty() {
                             st.settings.default_download_dir = std::path::PathBuf::from(dir_str.trim());
                         }
                         st.settings.user_agent = ua_str.trim().to_string();
                         st.settings.proxy_url = px_str.trim().to_string();
+                        st.settings.torznab_url = tz_url_str.trim().to_string();
+                        st.settings.torznab_api_key = tz_key_str.trim().to_string();
                         st.persist_settings();
                         st.modal = ActiveModal::None;
                         cx.notify();
@@ -929,6 +998,7 @@ fn render_options(
 fn render_shortcuts(p: &ThemePalette, state: Entity<AppState>) -> AnyElement {
     let rows = [
         ("Ctrl+N", "Add new download (full options)"),
+        ("Ctrl+F", "Search torrents (Audio / Video / Ebook / Software / Game)"),
         ("Ctrl+K", "Search / Quick Paste URL palette"),
         ("Ctrl+O", "Open Options dialog"),
         ("Space", "Toggle Inspector drawer"),

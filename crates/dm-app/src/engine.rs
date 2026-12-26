@@ -10,21 +10,32 @@ use dm_aria2::{Aria2Client, Aria2Config, Aria2Supervisor, EngineEvent, PollerCom
 use dm_bridge::{BridgeCommand, start_bridge};
 use dm_core::{
     AddDownloadRequest, AppSettings, DownloadItem, DownloadStatus, EngineHealth, EngineSnapshot,
-    HotSwapRequest, PostProcessOptions, SpeedLimit, TorrentTree, base64_encode,
-    classify_category, extract_filename, is_supported_url, parse_torrent_metadata,
+    HotSwapRequest, PostProcessOptions, SpeedLimit, TorrentCategory, TorrentTree, base64_encode,
+    build_archive_org_search_url, build_torznab_search_url, classify_category, extract_filename,
+    is_supported_url, parse_archive_org_response, parse_torrent_metadata, parse_torznab_rss,
 };
 use dm_storage::Storage;
 use dm_win32::toast::{DEFAULT_APP_ID, show_toast};
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use crate::state::TorrentPreview;
+use crate::state::{TorrentPreview, TorrentSearchOutcome};
 
 /// Commands emitted from GPUI actions to the background runtime (never blocking the UI thread).
 #[derive(Clone, Debug)]
 pub enum EngineCommand {
     AddDownload(AddDownloadRequest),
     InspectTorrent(PathBuf),
+    SearchTorrents {
+        query: String,
+        category: TorrentCategory,
+        torznab_url: String,
+        torznab_api_key: String,
+    },
+    FetchTorrentUrl {
+        url: String,
+        fallback_name: String,
+    },
     AddTorrent {
         base64: String,
         name: String,
@@ -94,8 +105,10 @@ impl EngineHandle {
         snapshot_tx: Sender<EngineSnapshot>,
         bridge_tx: Sender<BridgeCommand>,
         torrent_tx: Sender<TorrentPreview>,
+        torrent_search_tx: Sender<TorrentSearchOutcome>,
     ) -> Self {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<EngineCommand>(128);
+        let cmd_tx_self = cmd_tx.clone();
 
         std::thread::Builder::new()
             .name("dm-engine-rt".into())
@@ -334,6 +347,42 @@ impl EngineHandle {
                                 }
                                 if let Some(s) = &storage {
                                     let _ = s.upsert_download(&item).await;
+                                }
+                            }
+                            EngineCommand::SearchTorrents {
+                                query,
+                                category,
+                                torznab_url,
+                                torznab_api_key,
+                            } => {
+                                let tx = torrent_search_tx.clone();
+                                tokio::spawn(async move {
+                                    let outcome = run_torrent_search(
+                                        query,
+                                        category,
+                                        torznab_url,
+                                        torznab_api_key,
+                                    )
+                                    .await;
+                                    let _ = tx.try_send(outcome);
+                                });
+                            }
+                            EngineCommand::FetchTorrentUrl { url, fallback_name } => {
+                                if url.to_ascii_lowercase().starts_with("magnet:?") {
+                                    let req = AddDownloadRequest {
+                                        url,
+                                        filename: (!fallback_name.is_empty()).then_some(fallback_name),
+                                        dir: Some(active_download_dir.clone()),
+                                        max_connections: current_max_conn,
+                                        ..Default::default()
+                                    };
+                                    let _ = cmd_tx_self.try_send(EngineCommand::AddDownload(req));
+                                } else {
+                                    let tx = torrent_tx.clone();
+                                    tokio::spawn(async move {
+                                        let preview = fetch_and_parse_torrent(&url, &fallback_name).await;
+                                        let _ = tx.try_send(preview);
+                                    });
                                 }
                             }
                             EngineCommand::InspectTorrent(path) => {
@@ -660,6 +709,149 @@ fn open_url_external(url: String) {
             let _ = url;
         })
         .ok();
+}
+
+async fn run_torrent_search(
+    query: String,
+    category: TorrentCategory,
+    torznab_url: String,
+    torznab_api_key: String,
+) -> TorrentSearchOutcome {
+    let http = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent("Slipstream/0.1")
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return TorrentSearchOutcome {
+                query,
+                results: Vec::new(),
+                error: Some(format!("HTTP client init failed: {e}")),
+            };
+        }
+    };
+
+    let mut results = Vec::new();
+    let mut errors = Vec::new();
+
+    // 1. Optional user-configured Torznab endpoint (Prowlarr / Jackett / self-hosted).
+    if !torznab_url.trim().is_empty() {
+        let t_url = build_torznab_search_url(&torznab_url, &torznab_api_key, &query, category);
+        match http.get(&t_url).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.text().await {
+                Ok(xml) => results.extend(parse_torznab_rss(&xml, category)),
+                Err(e) => errors.push(format!("Torznab read failed: {e}")),
+            },
+            Ok(resp) => errors.push(format!("Torznab returned HTTP {}", resp.status().as_u16())),
+            Err(e) => errors.push(format!("Torznab request failed: {e}")),
+        }
+    }
+
+    // 2. Built-in public-domain / open-source Internet Archive torrent search.
+    let ia_url = build_archive_org_search_url(&query, category, 40);
+    match http.get(&ia_url).send().await {
+        Ok(resp) if resp.status().is_success() => match resp.text().await {
+            Ok(body) => match parse_archive_org_response(&body, category) {
+                Ok(items) => results.extend(items),
+                Err(e) => errors.push(e),
+            },
+            Err(e) => errors.push(format!("Internet Archive read failed: {e}")),
+        },
+        Ok(resp) => errors.push(format!(
+            "Internet Archive returned HTTP {}",
+            resp.status().as_u16()
+        )),
+        Err(e) => errors.push(format!("Internet Archive request failed: {e}")),
+    }
+
+    let error = if results.is_empty() && !errors.is_empty() {
+        Some(errors.join(" • "))
+    } else {
+        for err in &errors {
+            log::warn!("torrent search partial error: {err}");
+        }
+        None
+    };
+
+    TorrentSearchOutcome {
+        query,
+        results,
+        error,
+    }
+}
+
+async fn fetch_and_parse_torrent(url: &str, fallback_name: &str) -> TorrentPreview {
+    let http = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent("Slipstream/0.1")
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return TorrentPreview {
+                name: fallback_name.to_string(),
+                base64: String::new(),
+                tree: TorrentTree::new(&[], &[]),
+                error: Some(format!("HTTP client init failed: {e}")),
+            };
+        }
+    };
+    let resp = match http.get(url).send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            return TorrentPreview {
+                name: fallback_name.to_string(),
+                base64: String::new(),
+                tree: TorrentTree::new(&[], &[]),
+                error: Some(format!("Failed to download .torrent (HTTP {})", r.status().as_u16())),
+            };
+        }
+        Err(e) => {
+            return TorrentPreview {
+                name: fallback_name.to_string(),
+                base64: String::new(),
+                tree: TorrentTree::new(&[], &[]),
+                error: Some(format!("Failed to download .torrent: {e}")),
+            };
+        }
+    };
+    let bytes = match resp.bytes().await {
+        Ok(b) if b.len() <= 16 * 1024 * 1024 => b,
+        Ok(_) => {
+            return TorrentPreview {
+                name: fallback_name.to_string(),
+                base64: String::new(),
+                tree: TorrentTree::new(&[], &[]),
+                error: Some(".torrent file exceeds 16 MiB limit".into()),
+            };
+        }
+        Err(e) => {
+            return TorrentPreview {
+                name: fallback_name.to_string(),
+                base64: String::new(),
+                tree: TorrentTree::new(&[], &[]),
+                error: Some(format!("Failed reading .torrent bytes: {e}")),
+            };
+        }
+    };
+    match parse_torrent_metadata(&bytes) {
+        Ok(meta) => {
+            let suggested: Vec<usize> = (0..meta.files.len()).collect();
+            TorrentPreview {
+                name: meta.name,
+                base64: base64_encode(&bytes),
+                tree: TorrentTree::new(&meta.files, &suggested),
+                error: None,
+            }
+        }
+        Err(e) => TorrentPreview {
+            name: fallback_name.to_string(),
+            base64: String::new(),
+            tree: TorrentTree::new(&[], &[]),
+            error: Some(e),
+        },
+    }
 }
 
 fn open_in_explorer(path: PathBuf) {
