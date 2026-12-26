@@ -1,0 +1,343 @@
+use std::path::PathBuf;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::bitfield::{HEATMAP_BUCKETS, SegmentRange};
+use crate::ring_buffer::SpeedRingBuffer;
+
+/// Queue status for a tracked download.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadStatus {
+    #[default]
+    Waiting,
+    Active,
+    Paused,
+    Complete,
+    LinkExpired,
+    Error,
+    Removed,
+}
+
+impl DownloadStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Active => "active",
+            Self::Paused => "paused",
+            Self::Complete => "complete",
+            Self::LinkExpired => "link_expired",
+            Self::Error => "error",
+            Self::Removed => "removed",
+        }
+    }
+
+    pub fn from_db(raw: &str) -> Self {
+        match raw {
+            "active" => Self::Active,
+            "paused" => Self::Paused,
+            "complete" => Self::Complete,
+            "link_expired" => Self::LinkExpired,
+            "error" => Self::Error,
+            "removed" => Self::Removed,
+            _ => Self::Waiting,
+        }
+    }
+}
+
+/// Sidebar queue filters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QueueFilter {
+    #[default]
+    All,
+    Active,
+    Paused,
+    Complete,
+    Failed,
+}
+
+/// File category buckets shown in the sidebar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileCategory {
+    Archives,
+    Media,
+    Software,
+    #[default]
+    Other,
+}
+
+impl FileCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Archives => "Archives",
+            Self::Media => "Media",
+            Self::Software => "Software",
+            Self::Other => "Other",
+        }
+    }
+
+    pub fn from_db(raw: &str) -> Self {
+        match raw {
+            "archives" => Self::Archives,
+            "media" => Self::Media,
+            "software" => Self::Software,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Per-download post-processing configuration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostProcessOptions {
+    pub shrink_in_place: bool,
+    pub auto_extract: bool,
+    pub verify_sha256: bool,
+    pub expected_sha256: Option<String>,
+}
+
+/// Global download bandwidth cap (0 = unlimited).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeedLimit {
+    pub bytes_per_sec: u64,
+}
+
+impl SpeedLimit {
+    pub const UNLIMITED: Self = Self { bytes_per_sec: 0 };
+
+    pub fn is_unlimited(self) -> bool {
+        self.bytes_per_sec == 0
+    }
+
+    pub fn to_aria2_value(self) -> String {
+        if self.bytes_per_sec == 0 {
+            "0".to_string()
+        } else {
+            self.bytes_per_sec.to_string()
+        }
+    }
+}
+
+/// Health state of the supervised `aria2c.exe` sidecar.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineHealth {
+    #[default]
+    Starting,
+    Healthy { version: String, rpc_port: u16 },
+    Restarting { attempt: u32, reason: String },
+    Unavailable { reason: String },
+}
+
+/// Immutable per-download snapshot pushed from the background poller to the UI thread.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DownloadItem {
+    /// Stable Slipstream ID (UUID persisted in SQLite).
+    pub id: String,
+    /// Current aria2 GID (changes after Hot-Swap URL).
+    pub gid: Option<String>,
+    pub name: String,
+    pub url: String,
+    pub dir: PathBuf,
+    pub out: String,
+    pub status: DownloadStatus,
+    pub category: FileCategory,
+    pub total_bytes: u64,
+    pub completed_bytes: u64,
+    pub speed_bps: u64,
+    pub upload_bps: u64,
+    pub connections: u32,
+    pub max_connections: u32,
+    pub error_message: Option<String>,
+    pub sha256_verified: Option<bool>,
+    pub referer: Option<String>,
+    pub user_agent: Option<String>,
+    pub headers: Vec<String>,
+    pub post_process: PostProcessOptions,
+    /// 64-bucket normalized completion array (`0.0..=1.0`) for the live chunk heatmap.
+    pub heatmap: Vec<f32>,
+    /// Optional byte-range segments (used for HyperDownload-compatible RPC extensions).
+    pub segments: Vec<SegmentRange>,
+    /// Fixed 60-sample speed sparkline for the Inspector drawer.
+    pub speed_history: SpeedRingBuffer,
+    pub is_torrent: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl DownloadItem {
+    pub fn new_queued(
+        id: String,
+        url: String,
+        dir: PathBuf,
+        out: String,
+        category: FileCategory,
+        max_connections: u32,
+    ) -> Self {
+        let now = Utc::now();
+        Self {
+            id,
+            gid: None,
+            name: out.clone(),
+            url,
+            dir,
+            out,
+            status: DownloadStatus::Waiting,
+            category,
+            total_bytes: 0,
+            completed_bytes: 0,
+            speed_bps: 0,
+            upload_bps: 0,
+            connections: 0,
+            max_connections: max_connections.clamp(1, 16),
+            error_message: None,
+            sha256_verified: None,
+            referer: None,
+            user_agent: None,
+            headers: Vec::new(),
+            post_process: PostProcessOptions::default(),
+            heatmap: vec![0.0; HEATMAP_BUCKETS],
+            segments: Vec::new(),
+            speed_history: SpeedRingBuffer::new(),
+            is_torrent: false,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    pub fn progress(&self) -> f32 {
+        if self.status == DownloadStatus::Complete {
+            return 1.0;
+        }
+        if self.total_bytes == 0 {
+            return 0.0;
+        }
+        (self.completed_bytes as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
+    }
+
+    pub fn eta_seconds(&self) -> Option<u64> {
+        if self.status != DownloadStatus::Active || self.speed_bps == 0 || self.total_bytes <= self.completed_bytes {
+            return None;
+        }
+        Some((self.total_bytes - self.completed_bytes) / self.speed_bps)
+    }
+
+    pub fn dest_path(&self) -> PathBuf {
+        self.dir.join(&self.out)
+    }
+
+    pub fn matches_queue(&self, filter: QueueFilter) -> bool {
+        match filter {
+            QueueFilter::All => true,
+            QueueFilter::Active => matches!(self.status, DownloadStatus::Active | DownloadStatus::Waiting),
+            QueueFilter::Paused => self.status == DownloadStatus::Paused,
+            QueueFilter::Complete => self.status == DownloadStatus::Complete,
+            QueueFilter::Failed => matches!(self.status, DownloadStatus::Error | DownloadStatus::LinkExpired),
+        }
+    }
+}
+
+/// Logical drive space summary for the sidebar and preflight guard.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveInfo {
+    pub root: String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+}
+
+/// Per-host header/cookie/connection preset persisted in SQLite.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostRule {
+    pub host: String,
+    pub max_connections: u32,
+    pub user_agent: Option<String>,
+    pub referer: Option<String>,
+    pub cookies: Option<String>,
+    pub extra_headers: Vec<String>,
+}
+
+/// Compact snapshot pushed from the background tokio runtime to GPUI's UI thread.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EngineSnapshot {
+    pub items: Vec<DownloadItem>,
+    pub aggregate_speed_bps: u64,
+    pub active_connections: u32,
+    pub sleep_locked: bool,
+    pub speed_limit: SpeedLimit,
+    pub health: EngineHealth,
+    pub drives: Vec<DriveInfo>,
+    pub global_speed_history: SpeedRingBuffer,
+    pub tick: u64,
+}
+
+impl EngineSnapshot {
+    pub fn aggregate_progress(&self) -> Option<f32> {
+        let mut total = 0u64;
+        let mut done = 0u64;
+        let mut any_active = false;
+        for item in &self.items {
+            if matches!(item.status, DownloadStatus::Active | DownloadStatus::Paused | DownloadStatus::Waiting) {
+                any_active |= item.status == DownloadStatus::Active;
+                if item.total_bytes > 0 {
+                    total = total.saturating_add(item.total_bytes);
+                    done = done.saturating_add(item.completed_bytes.min(item.total_bytes));
+                }
+            }
+        }
+        if !any_active || total == 0 {
+            return None;
+        }
+        Some((done as f64 / total as f64).clamp(0.0, 1.0) as f32)
+    }
+
+    pub fn counts(&self) -> (usize, usize, usize, usize, usize) {
+        let all = self.items.len();
+        let mut active = 0;
+        let mut paused = 0;
+        let mut done = 0;
+        let mut failed = 0;
+        for item in &self.items {
+            match item.status {
+                DownloadStatus::Active | DownloadStatus::Waiting => active += 1,
+                DownloadStatus::Paused => paused += 1,
+                DownloadStatus::Complete => done += 1,
+                DownloadStatus::Error | DownloadStatus::LinkExpired => failed += 1,
+                DownloadStatus::Removed => {}
+            }
+        }
+        (all, active, paused, done, failed)
+    }
+}
+
+/// Request accepted by both the UI modal and `dm-bridge` HTTP/native-messaging API.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AddDownloadRequest {
+    pub url: String,
+    pub filename: Option<String>,
+    pub dir: Option<PathBuf>,
+    pub referer: Option<String>,
+    pub user_agent: Option<String>,
+    pub cookies: Option<String>,
+    #[serde(default)]
+    pub headers: Vec<String>,
+    #[serde(default = "default_connections")]
+    pub max_connections: u32,
+    #[serde(default)]
+    pub post_process: PostProcessOptions,
+}
+
+fn default_connections() -> u32 {
+    16
+}
+
+/// Request to replace an expired signed URL without losing downloaded progress.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HotSwapRequest {
+    pub id: String,
+    pub new_url: String,
+    #[serde(default)]
+    pub headers: Vec<String>,
+    pub cookies: Option<String>,
+    pub referer: Option<String>,
+}

@@ -1,0 +1,197 @@
+//! Core domain types, chunk-heatmap bitfield decoder, speed sparkline ring buffer,
+//! `rustyfiles` `look.json` v1 contract, CLI argument parser, and lightweight i18n.
+
+pub mod bitfield;
+pub mod i18n;
+pub mod look;
+pub mod models;
+pub mod ring_buffer;
+
+pub use bitfield::{HEATMAP_BUCKETS, SegmentRange, bitfield_to_hd_map, decode_bitfield, hex_to_buckets};
+pub use i18n::{Locale, Strings};
+pub use look::{
+    GlassConfig, LaunchArgs, LookColors, LookConfig, Rgba8, ThemeMode, ThemeSetting, WindowMaterial,
+    discover_look_path, load_look_file, parse_hex_color,
+};
+pub use models::{
+    AddDownloadRequest, DownloadItem, DownloadStatus, DriveInfo, EngineHealth, EngineSnapshot,
+    FileCategory, HostRule, HotSwapRequest, PostProcessOptions, QueueFilter, SpeedLimit,
+};
+pub use ring_buffer::{SPARKLINE_SAMPLES, SpeedRingBuffer};
+
+/// Validates URLs accepted by Slipstream (`http://`, `https://`, `magnet:?`).
+pub fn is_supported_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("magnet:?")
+}
+
+/// Extracts a human-readable display filename from a URL or magnet link.
+pub fn extract_filename(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.to_ascii_lowercase().starts_with("magnet:") {
+        if let Some(dn) = trimmed
+            .split(['?', '&'])
+            .find_map(|kv| kv.strip_prefix("dn="))
+            .filter(|s| !s.is_empty())
+        {
+            return percent_decode_lite(&dn.replace('+', " "));
+        }
+        return "magnet-download".to_string();
+    }
+    let no_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    no_query
+        .rsplit('/')
+        .find(|seg| !seg.is_empty())
+        .map(percent_decode_lite)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "download".to_string())
+}
+
+fn percent_decode_lite(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Classifies a filename into a sidebar category based on extension.
+pub fn classify_category(filename: &str) -> FileCategory {
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "zst" | "bz2" | "iso" => FileCategory::Archives,
+        "mp4" | "mkv" | "webm" | "avi" | "mov" | "mp3" | "flac" | "wav" | "ogg" | "m4a" | "png"
+        | "jpg" | "jpeg" | "webp" | "gif" => FileCategory::Media,
+        "exe" | "msi" | "msix" | "appx" | "dmg" | "deb" | "rpm" | "pkg" | "whl" | "apk" => {
+            FileCategory::Software
+        }
+        _ => FileCategory::Other,
+    }
+}
+
+/// Formats byte sizes with binary IEC units (`KiB`, `MiB`, `GiB`, `TiB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut val = bytes as f64;
+    let mut idx = 0;
+    while val >= 1024.0 && idx < UNITS.len() - 1 {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if val >= 100.0 {
+        format!("{val:.0} {}", UNITS[idx])
+    } else {
+        format!("{val:.1} {}", UNITS[idx])
+    }
+}
+
+/// Formats a byte/sec rate as a compact speed string.
+pub fn format_speed(bytes_per_sec: u64) -> String {
+    if bytes_per_sec == 0 {
+        return "0 B/s".to_string();
+    }
+    format!("{}/s", format_bytes(bytes_per_sec))
+}
+
+/// Formats an optional ETA in seconds into compact `Xh Ym` / `Xm Ys` / `Xs`.
+pub fn format_eta(seconds: Option<u64>) -> String {
+    let Some(secs) = seconds else {
+        return "—".to_string();
+    };
+    if secs >= 3600 {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        format!("{h}h {m}m")
+    } else if secs >= 60 {
+        let m = secs / 60;
+        let s = secs % 60;
+        format!("{m}m {s}s")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Computes whether a status string / exit code represents an expired signed CDN link.
+pub fn is_link_expired_error(error_code: Option<&str>, error_message: &str) -> bool {
+    let msg = error_message.to_ascii_lowercase();
+    if msg.contains("403")
+        || msg.contains("410")
+        || msg.contains("forbidden")
+        || msg.contains("gone")
+        || msg.contains("expired")
+        || msg.contains("signature")
+    {
+        return true;
+    }
+    // aria2 error code 22 = HTTP response header was bad or unexpected (commonly 403/410),
+    // only treated as expired when message hints at auth/expiration or status error.
+    matches!(error_code, Some("22")) && (msg.contains("status") || msg.contains("authorization"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_validation_and_filename_extraction() {
+        assert!(is_supported_url("https://example.com/archive.zip?sig=abc"));
+        assert!(is_supported_url("http://127.0.0.1:8080/file.bin"));
+        assert!(is_supported_url("magnet:?xt=urn:btih:abc&dn=Linux+ISO"));
+        assert!(!is_supported_url("C:\\Users\\demo\\file.zip"));
+        assert!(!is_supported_url("https://bad url with spaces"));
+
+        assert_eq!(extract_filename("https://cdn.example.com/My%20File.zip?token=1"), "My File.zip");
+        assert_eq!(extract_filename("magnet:?xt=urn:btih:abc&dn=Ubuntu+26.04"), "Ubuntu 26.04");
+        assert_eq!(classify_category("weights.tar.zst"), FileCategory::Archives);
+        assert_eq!(classify_category("clip.mkv"), FileCategory::Media);
+        assert_eq!(classify_category("setup.msi"), FileCategory::Software);
+        assert_eq!(classify_category("weights.safetensors"), FileCategory::Other);
+    }
+
+    #[test]
+    fn formatting_helpers() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1024 * 1024 * 12), "12.0 MiB");
+        assert_eq!(format_speed(0), "0 B/s");
+        assert_eq!(format_eta(Some(5520)), "1h 32m");
+        assert_eq!(format_eta(Some(95)), "1m 35s");
+        assert_eq!(format_eta(None), "—");
+    }
+
+    #[test]
+    fn link_expired_detection() {
+        assert!(is_link_expired_error(Some("22"), "The response status is not successful. status=403"));
+        assert!(is_link_expired_error(None, "HTTP 410 Gone"));
+        assert!(!is_link_expired_error(Some("3"), "Resource not found (404)"));
+    }
+}

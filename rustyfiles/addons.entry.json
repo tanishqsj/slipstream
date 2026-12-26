@@ -1,0 +1,27 @@
+{
+  "id": "slipstream",
+  "name": "Slipstream",
+  "version": "0.1.0",
+  "license": "MIT",
+  "by": "community",
+  "author": "tanishqsj",
+  "experimental": true,
+  "source": "https://github.com/tanishqsj/slipstream",
+  "files": {
+    "x64": {
+      "url": "https://github.com/tanishqsj/slipstream/releases/download/v0.1.0/slipstream-0.1.0-x64.zip",
+      "sha256": "REPLACE_WITH_CI_SHA256_FOR_X64_ZIP",
+      "size": 0
+    }
+  },
+  "extension": {
+    "url": "https://github.com/tanishqsj/slipstream/releases/download/v0.1.0/slipstream-0.1.0-extension.zip",
+    "sha256": "REPLACE_WITH_CI_SHA256_FOR_EXTENSION_ZIP",
+    "size": 0
+  },
+  "uninstall": "--uninstall",
+  "icon": "https://raw.githubusercontent.com/tanishqsj/slipstream/v0.1.0/assets/slipstream-256.png",
+  "summary": "Multi-connection download manager with live chunk heatmap, expired-link hot-swap, and shrink-in-place ZIP extraction.",
+  "description": "A native Windows 11 download manager built on rustyfiles' rf-gpui stack and aria2c over loopback JSON-RPC/WebSocket. Supervises aria2c with a Windows Job Object so no zombie process survives exit, decodes aria2 piece bitfields into a live 64-bucket chunk heatmap with a 60-sample speed sparkline, supports HTTP 403/410 expired-link hot-swap without losing progress, verifies SHA-256 hashes, extracts large ZIP archives in place using reverse truncation, and follows rustyfiles' look.json (theme, palette, accent, font, text size, language, Mica/Mica Alt/Acrylic/Solid/HyperGlass) live while running. Connects only to URLs you explicitly download (plus an authenticated 127.0.0.1 bridge for the optional browser extension).",
+  "usage": "Install from Settings > Add-ons, then click Open. Press Space to toggle the Inspector drawer and Ctrl+K for the Command Palette. Removing Slipstream runs slipstream.exe --uninstall to unregister any browser native messaging host and remove optional autostart entries. Settings, SQLite history, and session data live in %APPDATA%\\slipstream and %LOCALAPPDATA%\\slipstream."
+}

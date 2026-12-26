@@ -1,0 +1,19 @@
+[package]
+name = "dm-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "SQLite (WAL) persistence for download history, host header presets, settings, and rustyfiles hyperdownload-history.json sync"
+
+[dependencies]
+dm-core.workspace = true
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+tempfile.workspace = true

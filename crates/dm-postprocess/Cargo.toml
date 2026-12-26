@@ -1,0 +1,19 @@
+[package]
+name = "dm-postprocess"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Drive-space guard, streaming SHA-256 verifier, and reverse-truncation shrink-in-place ZIP extractor"
+
+[dependencies]
+dm-core.workspace = true
+dm-win32.workspace = true
+sha2.workspace = true
+hex.workspace = true
+zip.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

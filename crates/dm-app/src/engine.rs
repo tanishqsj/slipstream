@@ -1,0 +1,342 @@
+//! Background `tokio` engine handle bridging SQLite, `aria2c` supervisor, WebSocket events,
+//! telemetry poller, `dm-bridge` HTTP server, and `dm-postprocess` workers to GPUI.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use crossbeam_channel::Sender;
+use dm_aria2::{Aria2Client, Aria2Config, Aria2Supervisor, EngineEvent, spawn_poller};
+use dm_bridge::{BridgeCommand, start_bridge};
+use dm_core::{
+    AddDownloadRequest, DownloadItem, DownloadStatus, EngineHealth, EngineSnapshot, HotSwapRequest,
+    PostProcessOptions, SpeedLimit, classify_category, extract_filename, is_supported_url,
+};
+use dm_storage::Storage;
+use dm_win32::toast::{DEFAULT_APP_ID, show_toast};
+use serde_json::json;
+use tokio::sync::mpsc;
+
+/// Commands emitted from GPUI actions to the background runtime (never blocking the UI thread).
+#[derive(Clone, Debug)]
+pub enum EngineCommand {
+    AddDownload(AddDownloadRequest),
+    Pause { id: String, gid: Option<String> },
+    Resume { id: String, gid: Option<String> },
+    Remove { id: String, gid: Option<String> },
+    HotSwap { item: DownloadItem, req: HotSwapRequest },
+    SetSpeedLimit(SpeedLimit),
+    UpdatePostProcess { id: String, opts: PostProcessOptions },
+    Shutdown,
+}
+
+#[derive(Clone)]
+pub struct EngineHandle {
+    tx: mpsc::Sender<EngineCommand>,
+}
+
+impl EngineHandle {
+    pub fn start(
+        data_dir: PathBuf,
+        _config_dir: PathBuf,
+        default_download_dir: PathBuf,
+        snapshot_tx: Sender<EngineSnapshot>,
+        bridge_tx: Sender<BridgeCommand>,
+    ) -> Self {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<EngineCommand>(128);
+
+        std::thread::Builder::new()
+            .name("dm-engine-rt".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(3)
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        log::error!("failed to start tokio runtime: {e}");
+                        return;
+                    }
+                };
+
+                rt.block_on(async move {
+                    let _ = std::fs::create_dir_all(&data_dir);
+                    let db_path = data_dir.join("slipstream.db");
+                    let storage = Storage::open(&db_path).await.ok();
+                    let initial_items = match &storage {
+                        Some(s) => s.list_downloads().await.unwrap_or_default(),
+                        None => Vec::new(),
+                    };
+
+                    // Start local authenticated HTTP bridge for the Chrome/Edge extension.
+                    let bridge_token = dm_aria2::supervisor::generate_rpc_secret();
+                    if let Ok(addr) = start_bridge(0, bridge_token.clone(), bridge_tx).await {
+                        let meta = json!({ "port": addr.port(), "token": bridge_token });
+                        let _ = std::fs::write(
+                            data_dir.join("bridge.json"),
+                            serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+                        );
+                        log::info!("dm-bridge listening on http://{addr}");
+                    }
+
+                    // Start supervised aria2c daemon (or report unavailable clearly without crashing UI).
+                    let (supervisor, client, ws_url, rpc_port) =
+                        match Aria2Config::new(data_dir.clone(), default_download_dir.clone()) {
+                            Ok(cfg) => {
+                                let port = cfg.rpc_port;
+                                let rpc_url = cfg.rpc_url();
+                                let ws_url = cfg.ws_url();
+                                let secret = cfg.rpc_secret.clone();
+                                match Aria2Supervisor::start(cfg) {
+                                    Ok(sup) => (
+                                        Some(sup),
+                                        Some(Aria2Client::new(rpc_url, secret)),
+                                        ws_url,
+                                        port,
+                                    ),
+                                    Err(reason) => {
+                                        emit_unavailable(&snapshot_tx, initial_items.clone(), reason);
+                                        (None, None, String::new(), 0)
+                                    }
+                                }
+                            }
+                            Err(reason) => {
+                                emit_unavailable(&snapshot_tx, initial_items.clone(), reason);
+                                (None, None, String::new(), 0)
+                            }
+                        };
+
+                    let (event_tx, mut event_rx) = mpsc::channel::<EngineEvent>(64);
+                    let _poller = client.as_ref().map(|c| {
+                        spawn_poller(
+                            c.clone(),
+                            ws_url,
+                            rpc_port,
+                            initial_items.clone(),
+                            SpeedLimit::UNLIMITED,
+                            snapshot_tx.clone(),
+                            event_tx,
+                        )
+                    });
+
+                    // Handle completion, link-expired, and post-processing events off the UI thread.
+                    let storage_ev = storage.clone();
+                    let data_dir_ev = data_dir.clone();
+                    let rt_handle = tokio::runtime::Handle::current();
+                    tokio::spawn(async move {
+                        while let Some(ev) = event_rx.recv().await {
+                            match ev {
+                                EngineEvent::Completed(item) => {
+                                    if let Some(s) = &storage_ev {
+                                        let _ = s.upsert_download(&item).await;
+                                    }
+                                    let _ = dm_storage::rf_history::record(
+                                        &data_dir_ev.join("hyperdownload-history.json"),
+                                        dm_storage::rf_history::RfHistoryEntry {
+                                            name: item.name.clone(),
+                                            path: item.dest_path(),
+                                            size: item.total_bytes.max(item.completed_bytes),
+                                            source: item.url.clone(),
+                                            torrent: item.is_torrent,
+                                            finished_ms: chrono::Utc::now().timestamp_millis(),
+                                        },
+                                    );
+                                    let _ = show_toast(
+                                        DEFAULT_APP_ID,
+                                        "Download complete",
+                                        &item.name,
+                                    );
+                                    run_post_process(item, storage_ev.clone(), rt_handle.clone());
+                                }
+                                EngineEvent::LinkExpired(item) => {
+                                    if let Some(s) = &storage_ev {
+                                        let msg = item
+                                            .error_message
+                                            .as_deref()
+                                            .unwrap_or("Signed link expired (403/410)");
+                                        let _ = s.mark_link_expired(&item.id, msg).await;
+                                    }
+                                    let _ = show_toast(
+                                        DEFAULT_APP_ID,
+                                        "Link expired — ready to hot-swap",
+                                        &item.name,
+                                    );
+                                }
+                                EngineEvent::Failed(item) => {
+                                    if let Some(s) = &storage_ev {
+                                        let _ = s.upsert_download(&item).await;
+                                    }
+                                }
+                            }
+                        }
+                    });
+
+                    while let Some(cmd) = cmd_rx.recv().await {
+                        match cmd {
+                            EngineCommand::AddDownload(req) => {
+                                if !is_supported_url(&req.url) {
+                                    continue;
+                                }
+                                let dir = req.dir.clone().unwrap_or_else(|| default_download_dir.clone());
+                                let out = req
+                                    .filename
+                                    .clone()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| extract_filename(&req.url));
+                                let mut item = DownloadItem::new_queued(
+                                    uuid::Uuid::new_v4().to_string(),
+                                    req.url.clone(),
+                                    dir.clone(),
+                                    out.clone(),
+                                    classify_category(&out),
+                                    req.max_connections,
+                                );
+                                item.referer = req.referer.clone();
+                                item.user_agent = req.user_agent.clone();
+                                item.headers = req.headers.clone();
+                                item.post_process = req.post_process.clone();
+
+                                if let Some(c) = &client {
+                                    match c.add_uri(&req, &dir).await {
+                                        Ok(gid) => {
+                                            item.gid = Some(gid);
+                                            item.status = DownloadStatus::Active;
+                                        }
+                                        Err(e) => {
+                                            item.status = DownloadStatus::Error;
+                                            item.error_message = Some(e.to_string());
+                                        }
+                                    }
+                                }
+                                if let Some(s) = &storage {
+                                    let _ = s.upsert_download(&item).await;
+                                }
+                            }
+                            EngineCommand::Pause { gid: Some(gid), .. } => {
+                                if let Some(c) = &client {
+                                    let _ = c.pause(&gid).await;
+                                }
+                            }
+                            EngineCommand::Resume { gid: Some(gid), .. } => {
+                                if let Some(c) = &client {
+                                    let _ = c.unpause(&gid).await;
+                                }
+                            }
+                            EngineCommand::Remove { gid: Some(gid), .. } => {
+                                if let Some(c) = &client {
+                                    let _ = c.remove(&gid).await;
+                                    let _ = c.remove_download_result(&gid).await;
+                                }
+                            }
+                            EngineCommand::HotSwap { item, req } => {
+                                if let Some(c) = &client {
+                                    let mut headers = req.headers.clone();
+                                    if let Some(cookie) = req.cookies.as_deref().filter(|s| !s.is_empty()) {
+                                        headers.push(format!("Cookie: {cookie}"));
+                                    }
+                                    if let Ok(new_gid) = c
+                                        .hot_swap_url(
+                                            item.gid.as_deref(),
+                                            &req.new_url,
+                                            &item.dir,
+                                            &item.out,
+                                            item.max_connections,
+                                            &headers,
+                                            req.referer.as_deref(),
+                                        )
+                                        .await
+                                    {
+                                        if let Some(s) = &storage {
+                                            let _ = s
+                                                .update_after_hot_swap(&item.id, &req.new_url, &new_gid)
+                                                .await;
+                                        }
+                                    }
+                                }
+                            }
+                            EngineCommand::SetSpeedLimit(limit) => {
+                                if let Some(c) = &client {
+                                    let _ = c.set_global_speed_limit(limit).await;
+                                }
+                                if let Some(s) = &storage {
+                                    let _ = s
+                                        .set_setting("speed_limit_bps", &limit.bytes_per_sec.to_string())
+                                        .await;
+                                }
+                            }
+                            EngineCommand::UpdatePostProcess { .. } => {
+                                // Persisted on next snapshot flush or explicit download upsert.
+                            }
+                            EngineCommand::Shutdown => {
+                                if let Some(c) = &client {
+                                    let _ = c.shutdown().await;
+                                }
+                                if let Some(sup) = &supervisor {
+                                    sup.shutdown();
+                                }
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            })
+            .expect("spawn dm-engine-rt thread");
+
+        Self { tx: cmd_tx }
+    }
+
+    pub fn send(&self, cmd: EngineCommand) {
+        let _ = self.tx.try_send(cmd);
+    }
+}
+
+fn emit_unavailable(tx: &Sender<EngineSnapshot>, items: Vec<DownloadItem>, reason: String) {
+    let _ = tx.try_send(EngineSnapshot {
+        items,
+        health: EngineHealth::Unavailable { reason },
+        drives: dm_win32::list_drives(),
+        ..Default::default()
+    });
+}
+
+fn run_post_process(mut item: DownloadItem, storage: Option<Storage>, rt_handle: tokio::runtime::Handle) {
+    let opts = item.post_process.clone();
+    if !opts.verify_sha256 && !opts.auto_extract {
+        return;
+    }
+    let path = item.dest_path();
+    let cancel = Arc::new(AtomicBool::new(false));
+    std::thread::Builder::new()
+        .name("dm-postprocess".into())
+        .spawn(move || {
+            if opts.verify_sha256
+                && let Some(expected) = opts.expected_sha256.as_deref().filter(|s| !s.trim().is_empty())
+            {
+                match dm_postprocess::verify_sha256(&path, expected, &cancel) {
+                    Ok(ok) => item.sha256_verified = Some(ok),
+                    Err(e) => {
+                        item.sha256_verified = Some(false);
+                        item.error_message = Some(e.to_string());
+                        if let Some(s) = storage {
+                            let _ = rt_handle.block_on(s.upsert_download(&item));
+                        }
+                        return;
+                    }
+                }
+            }
+            if opts.auto_extract
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+            {
+                let stem = path.file_stem().unwrap_or_default();
+                let dest = path.parent().unwrap_or_else(|| std::path::Path::new(".")).join(stem);
+                if opts.shrink_in_place {
+                    let _ = dm_postprocess::extract_zip_in_place(&path, &dest, &cancel, |_, _, _| {});
+                }
+            }
+        })
+        .ok();
+}

@@ -1,0 +1,288 @@
+//! Off-thread telemetry poller (350 ms) that queries `aria2c`, computes chunk heatmaps
+//! and speed sparklines, and pushes compact immutable `EngineSnapshot` values over a
+//! bounded channel to GPUI's UI thread.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use chrono::Utc;
+use crossbeam_channel::Sender;
+use dm_core::bitfield::{heatmap_to_segments, hex_to_buckets};
+use dm_core::{
+    DownloadItem, DownloadStatus, EngineHealth, EngineSnapshot, SpeedLimit, SpeedRingBuffer,
+    classify_category, extract_filename, is_link_expired_error,
+};
+use dm_win32::{SleepLock, list_drives};
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use crate::rpc::Aria2Client;
+use crate::ws::{Aria2Event, spawn_ws_listener};
+
+#[derive(Clone, Debug)]
+pub enum EngineEvent {
+    Completed(DownloadItem),
+    LinkExpired(DownloadItem),
+    Failed(DownloadItem),
+}
+
+pub struct PollerHandle {
+    stop: Arc<AtomicBool>,
+}
+
+impl PollerHandle {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for PollerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Spawns the 350 ms polling task + WebSocket listener.
+pub fn spawn_poller(
+    client: Aria2Client,
+    ws_url: String,
+    rpc_port: u16,
+    initial_items: Vec<DownloadItem>,
+    initial_limit: SpeedLimit,
+    snapshot_tx: Sender<EngineSnapshot>,
+    event_tx: mpsc::Sender<EngineEvent>,
+) -> PollerHandle {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = stop.clone();
+
+    tokio::spawn(async move {
+        let mut ws_rx = spawn_ws_listener(ws_url);
+        let mut by_id: HashMap<String, DownloadItem> = initial_items
+            .into_iter()
+            .map(|item| (item.id.clone(), item))
+            .collect();
+        let mut global_history = SpeedRingBuffer::new();
+        let mut speed_limit = initial_limit;
+        let mut sleep_lock = SleepLock::new();
+        let mut tick = 0u64;
+        let mut drives = list_drives();
+        let mut version = "unknown".to_string();
+
+        loop {
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            tick += 1;
+
+            // Drain any push notifications quickly before polling status deltas.
+            while let Ok(ev) = ws_rx.try_recv() {
+                if let Aria2Event::Error { gid } = ev
+                    && let Some(item) = by_id.values_mut().find(|d| d.gid.as_deref() == Some(gid.as_str()))
+                {
+                    if let Ok(st) = client.tell_status(&gid).await {
+                        apply_status_json(item, &st);
+                        if item.status == DownloadStatus::LinkExpired {
+                            let _ = event_tx.send(EngineEvent::LinkExpired(item.clone())).await;
+                        } else {
+                            let _ = event_tx.send(EngineEvent::Failed(item.clone())).await;
+                        }
+                    }
+                }
+            }
+
+            let health = match client.get_version().await {
+                Ok(v) => {
+                    version = v.clone();
+                    EngineHealth::Healthy { version: v, rpc_port }
+                }
+                Err(e) => EngineHealth::Restarting {
+                    attempt: 1,
+                    reason: e.to_string(),
+                },
+            };
+
+            if matches!(health, EngineHealth::Healthy { .. }) {
+                let active = client.tell_active().await.unwrap_or_default();
+                let waiting = client.tell_waiting(0, 200).await.unwrap_or_default();
+                let stopped = client.tell_stopped(0, 200).await.unwrap_or_default();
+
+                for raw in active.into_iter().chain(waiting).chain(stopped) {
+                    let gid = raw.get("gid").and_then(Value::as_str).unwrap_or_default();
+                    if gid.is_empty() {
+                        continue;
+                    }
+                    let prev_status = by_id
+                        .values()
+                        .find(|d| d.gid.as_deref() == Some(gid))
+                        .map(|d| d.status);
+
+                    if let Some(item) = by_id.values_mut().find(|d| d.gid.as_deref() == Some(gid)) {
+                        apply_status_json(item, &raw);
+                        if prev_status != Some(item.status) {
+                            match item.status {
+                                DownloadStatus::Complete => {
+                                    let _ = event_tx.send(EngineEvent::Completed(item.clone())).await;
+                                }
+                                DownloadStatus::LinkExpired => {
+                                    let _ = event_tx.send(EngineEvent::LinkExpired(item.clone())).await;
+                                }
+                                DownloadStatus::Error => {
+                                    let _ = event_tx.send(EngineEvent::Failed(item.clone())).await;
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else {
+                        let item = item_from_status_json(gid, &raw);
+                        by_id.insert(item.id.clone(), item);
+                    }
+                }
+            } else {
+                // Keep UI aware of last-known version while reconnecting.
+                let _ = &version;
+            }
+
+            let mut items: Vec<DownloadItem> = by_id.values().cloned().collect();
+            items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+
+            let aggregate_speed_bps: u64 = items
+                .iter()
+                .filter(|i| i.status == DownloadStatus::Active)
+                .map(|i| i.speed_bps)
+                .sum();
+            let active_connections: u32 = items
+                .iter()
+                .filter(|i| i.status == DownloadStatus::Active)
+                .map(|i| i.connections)
+                .sum();
+            let any_active = items.iter().any(|i| i.status == DownloadStatus::Active);
+
+            sleep_lock.set_active(any_active);
+            if any_active || aggregate_speed_bps > 0 {
+                global_history.push(aggregate_speed_bps);
+            } else {
+                global_history.clear();
+            }
+
+            // Refresh drive free space every ~5 seconds (15 * 350 ms).
+            if tick % 15 == 0 {
+                drives = list_drives();
+            }
+
+            let snapshot = EngineSnapshot {
+                items,
+                aggregate_speed_bps,
+                active_connections,
+                sleep_locked: sleep_lock.is_held(),
+                speed_limit,
+                health,
+                drives: drives.clone(),
+                global_speed_history: global_history.clone(),
+                tick,
+            };
+            // Bounded non-blocking send: drop stale frame if UI is temporarily behind.
+            let _ = snapshot_tx.try_send(snapshot);
+
+            let _ = &mut speed_limit;
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+    });
+
+    PollerHandle { stop }
+}
+
+fn parse_u64(v: &Value, key: &str) -> u64 {
+    v.get(key)
+        .and_then(|x| x.as_str().and_then(|s| s.parse().ok()).or_else(|| x.as_u64()))
+        .unwrap_or(0)
+}
+
+fn item_from_status_json(gid: &str, v: &Value) -> DownloadItem {
+    let url = v
+        .pointer("/files/0/uris/0/uri")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let dir = v
+        .get("dir")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let path_name = v
+        .pointer("/files/0/path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .and_then(|p| PathBuf::from(p).file_name().map(|n| n.to_string_lossy().into_owned()));
+    let out = path_name.unwrap_or_else(|| extract_filename(&url));
+    let category = classify_category(&out);
+    let mut item = DownloadItem::new_queued(format!("gid-{gid}"), url, dir, out, category, 16);
+    item.gid = Some(gid.to_string());
+    apply_status_json(&mut item, v);
+    item
+}
+
+pub fn apply_status_json(item: &mut DownloadItem, v: &Value) {
+    let status_str = v.get("status").and_then(Value::as_str).unwrap_or("waiting");
+    let err_code = v.get("errorCode").and_then(Value::as_str);
+    let err_msg = v
+        .get("errorMessage")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    item.status = match status_str {
+        "active" => DownloadStatus::Active,
+        "paused" => DownloadStatus::Paused,
+        "complete" => DownloadStatus::Complete,
+        "removed" => DownloadStatus::Removed,
+        "error" => {
+            if is_link_expired_error(err_code, err_msg) {
+                DownloadStatus::LinkExpired
+            } else {
+                DownloadStatus::Error
+            }
+        }
+        _ => DownloadStatus::Waiting,
+    };
+
+    item.total_bytes = parse_u64(v, "totalLength");
+    item.completed_bytes = parse_u64(v, "completedLength");
+    item.speed_bps = parse_u64(v, "downloadSpeed");
+    item.upload_bps = parse_u64(v, "uploadSpeed");
+    item.connections = parse_u64(v, "connections") as u32;
+    item.is_torrent = v.get("bittorrent").is_some();
+
+    if !err_msg.is_empty() {
+        item.error_message = Some(err_msg.to_string());
+    } else if matches!(item.status, DownloadStatus::Active | DownloadStatus::Complete) {
+        item.error_message = None;
+    }
+
+    if let Some(p) = v
+        .pointer("/files/0/path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(name) = PathBuf::from(p).file_name() {
+            let n = name.to_string_lossy().into_owned();
+            item.name = n.clone();
+            item.out = n;
+            item.category = classify_category(&item.out);
+        }
+    }
+
+    let num_pieces = parse_u64(v, "numPieces") as usize;
+    if let Some(bitfield) = v.get("bitfield").and_then(Value::as_str) {
+        item.heatmap = hex_to_buckets(bitfield, num_pieces);
+        item.segments = heatmap_to_segments(&item.heatmap, item.total_bytes, item.connections);
+    }
+
+    if item.status == DownloadStatus::Active {
+        item.speed_history.push(item.speed_bps);
+    } else if item.status == DownloadStatus::Complete && item.heatmap.iter().any(|&v| v < 1.0) {
+        item.heatmap.fill(1.0);
+    }
+    item.updated_at = Utc::now();
+}

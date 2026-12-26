@@ -1,0 +1,20 @@
+[package]
+name = "dm-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Authenticated loopback HTTP bridge (axum) and Chrome/Edge Native Messaging host registration"
+
+[dependencies]
+dm-core.workspace = true
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+crossbeam-channel.workspace = true
+log.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+windows-core.workspace = true

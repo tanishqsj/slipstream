@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Slipstream</title>
+  <style>
+    body {
+      width: 260px;
+      margin: 0;
+      padding: 12px;
+      font: 13px/1.4 "Segoe UI Variable Text", "Segoe UI", sans-serif;
+      background: #202226;
+      color: #e6e8eb;
+    }
+    label { display: block; margin-top: 8px; color: #adb2b8; font-size: 12px; }
+    input[type="number"], input[type="password"] {
+      width: 100%;
+      box-sizing: border-box;
+      margin-top: 4px;
+      padding: 6px 8px;
+      border: 1px solid #3c4048;
+      border-radius: 6px;
+      background: #1a1c1f;
+      color: #e6e8eb;
+    }
+    .row { display: flex; align-items: center; justify-content: space-between; margin-top: 6px; }
+    button {
+      margin-top: 12px;
+      width: 100%;
+      padding: 7px;
+      border: none;
+      border-radius: 6px;
+      background: #7cc4b8;
+      color: #0b2621;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    #status { margin-top: 8px; font-size: 11px; color: #7cc4b8; min-height: 14px; }
+  </style>
+</head>
+<body>
+  <strong>Slipstream Capture</strong>
+  <div class="row">
+    <span>Intercept downloads</span>
+    <input id="enabled" type="checkbox" checked />
+  </div>
+  <label>Bridge port (optional)
+    <input id="port" type="number" min="0" max="65535" placeholder="0 (use native host)" />
+  </label>
+  <label>Bridge token (optional)
+    <input id="token" type="password" placeholder="Shared secret" />
+  </label>
+  <button id="save">Save</button>
+  <div id="status"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

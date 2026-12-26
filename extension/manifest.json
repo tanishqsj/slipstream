@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Slipstream Download Capture",
+  "version": "0.1.0",
+  "description": "Hands browser downloads (URL, cookies, referer, User-Agent) straight to Slipstream.",
+  "permissions": ["downloads", "cookies", "storage", "nativeMessaging"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Slipstream"
+  }
+}

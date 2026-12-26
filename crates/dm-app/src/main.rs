@@ -1,0 +1,225 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+//! Slipstream entry point (`slipstream.exe`).
+//!
+//! Supports `rustyfiles`'s add-on contract:
+//! - `--theme <system|light|dark|black>`
+//! - `--lang <code>`
+//! - `--settings`
+//! - `--add <url>`
+//! - `--watch <gid> <file>`
+//! - `RUSTYFILES_LOOK` (fallback: `<exe_dir>/../../look.json`)
+//! - `--uninstall` (unregisters browser host, removes optional autostart)
+//! - `serve --data <dir> --downloads <dir>` (HyperDownload-compatible headless RPC daemon)
+//! - Unknown arguments are silently ignored.
+
+mod engine;
+mod headless;
+mod state;
+mod theme;
+mod tray;
+mod ui;
+
+use std::path::PathBuf;
+
+use dm_core::look::{ENV_RUSTYFILES_LOOK, LaunchArgs, ThemeMode, ThemeSetting, discover_look_path, load_look_file};
+use dm_core::LookConfig;
+use gpui::{App, AppContext, Bounds, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions, TitlebarOptions, point, px, size};
+
+use crate::engine::EngineHandle;
+use crate::state::AppState;
+use crate::theme::window_background_for;
+use crate::ui::SlipstreamWindow;
+
+fn app_config_dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("slipstream")
+}
+
+fn app_local_data_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("slipstream")
+}
+
+fn default_downloads_dir() -> PathBuf {
+    dirs::download_dir().unwrap_or_else(app_local_data_dir)
+}
+
+fn resolve_initial_look(args: &LaunchArgs) -> (LookConfig, Option<PathBuf>) {
+    let env_look = std::env::var_os(ENV_RUSTYFILES_LOOK).map(PathBuf::from);
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
+    let look_path = discover_look_path(env_look.as_deref(), exe_dir.as_deref());
+
+    let mut cfg = look_path
+        .as_deref()
+        .and_then(|p| load_look_file(p).ok())
+        .unwrap_or_else(|| {
+            let mode = match args.theme.unwrap_or(ThemeSetting::Dark) {
+                ThemeSetting::Light => ThemeMode::Light,
+                ThemeSetting::Black => ThemeMode::Black,
+                ThemeSetting::Dark | ThemeSetting::System => ThemeMode::Dark,
+            };
+            LookConfig::fallback(mode)
+        });
+
+    if let Some(theme_arg) = args.theme {
+        cfg.theme_setting = theme_arg;
+        if look_path.is_none() {
+            cfg.theme = match theme_arg {
+                ThemeSetting::Light => ThemeMode::Light,
+                ThemeSetting::Black => ThemeMode::Black,
+                ThemeSetting::Dark | ThemeSetting::System => ThemeMode::Dark,
+            };
+            cfg.colors = dm_core::LookColors::for_mode(cfg.theme);
+            cfg.accent = cfg.colors.accent.clone();
+        }
+    }
+    if let Some(lang) = args.lang.as_deref().filter(|s| !s.is_empty() && *s != "system") {
+        cfg.language = lang.to_string();
+    }
+    (cfg, look_path)
+}
+
+fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let args = LaunchArgs::parse(std::env::args().skip(1));
+    let config_dir = app_config_dir();
+    let data_dir = app_local_data_dir();
+
+    // 1. Clean uninstall (mandatory rustyfiles add-on rule).
+    if args.uninstall {
+        dm_bridge::unregister_native_host(Some(&data_dir));
+        dm_win32::remove_autostart();
+        // Best-effort shutdown of any headless daemon listening in data_dir/rpc.json.
+        let _ = headless::try_shutdown_existing(&data_dir);
+        return;
+    }
+
+    // 2. Native messaging registration / unregistration helpers.
+    if args.register_host {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = dm_bridge::register_native_host(&exe, &data_dir, &[]);
+        }
+        return;
+    }
+    if args.unregister_host {
+        dm_bridge::unregister_native_host(Some(&data_dir));
+        return;
+    }
+
+    // 3. Browser Native Messaging stdio trampoline mode.
+    if args.native_host {
+        run_native_host_mode(&data_dir);
+        return;
+    }
+
+    // 4. Headless `serve` mode compatible with rustyfiles' hyperdownload contract.
+    if args.serve {
+        let serve_data = args.data_dir.unwrap_or_else(|| data_dir.clone());
+        let serve_downloads = args.downloads_dir.unwrap_or_else(default_downloads_dir);
+        if let Err(e) = headless::run_headless(serve_data, serve_downloads) {
+            log::error!("slipstream serve failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // 5. Full native GPUI desktop application.
+    let (initial_look, look_path) = resolve_initial_look(&args);
+    let download_dir = args.downloads_dir.clone().unwrap_or_else(default_downloads_dir);
+    let open_settings = args.open_settings;
+    let initial_add_url = args.add_url.clone();
+
+    let (snapshot_tx, snapshot_rx) = crossbeam_channel::bounded(4);
+    let (bridge_tx, bridge_rx) = crossbeam_channel::bounded(64);
+    let (look_tx, look_rx) = crossbeam_channel::bounded(8);
+
+    let _look_watcher = look_path
+        .clone()
+        .map(|p| dm_win32::LookWatcher::spawn(p, look_tx));
+
+    let engine = EngineHandle::start(
+        data_dir.clone(),
+        config_dir.clone(),
+        download_dir.clone(),
+        snapshot_tx,
+        bridge_tx,
+    );
+
+    let _tray = tray::init_tray();
+    let initial_bg: WindowBackgroundAppearance = window_background_for(initial_look.effective_material());
+    let has_look_file = look_path.is_some();
+
+    gpui_platform::application().run(move |cx: &mut App| {
+        let state = cx.new(|_| {
+            let mut st = AppState::new(
+                initial_look.clone(),
+                has_look_file,
+                download_dir.clone(),
+                snapshot_rx.clone(),
+                bridge_rx.clone(),
+                look_rx.clone(),
+                engine.clone(),
+            );
+            st.settings_open = open_settings;
+            if let Some(url) = initial_add_url.clone() {
+                st.open_add_modal(url);
+            }
+            st
+        });
+
+        let bounds = Bounds::centered(None, size(px(1180.0), px(740.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(860.0), px(520.0))),
+            window_background: initial_bg,
+            window_decorations: Some(WindowDecorations::Client),
+            titlebar: Some(TitlebarOptions {
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(12.0), px(12.0))),
+                title: None,
+            }),
+            app_owns_titlebar_drag: true,
+            ..Default::default()
+        };
+
+        let opened = cx.open_window(options, move |window, cx| {
+            window.set_window_title("Slipstream");
+            cx.new(|cx| SlipstreamWindow::new(state.clone(), window, cx))
+        });
+
+        if let Err(e) = opened {
+            log::error!("failed to open main window: {e:#}");
+            cx.quit();
+        }
+    });
+}
+
+fn run_native_host_mode(data_dir: &PathBuf) {
+    let mut stdin = std::io::stdin().lock();
+    let mut stdout = std::io::stdout().lock();
+    let Ok(Some(msg)) = dm_bridge::read_native_message(&mut stdin) else {
+        return;
+    };
+    let reply = if let Ok(text) = std::fs::read_to_string(data_dir.join("bridge.json"))
+        && let Ok(meta) = serde_json::from_str::<serde_json::Value>(&text)
+        && let (Some(port), Some(token)) = (meta["port"].as_u64(), meta["token"].as_str())
+    {
+        let client = reqwest::blocking::Client::new();
+        let res = client
+            .post(format!("http://127.0.0.1:{port}/v1/downloads"))
+            .header("X-Slipstream-Token", token)
+            .json(&msg)
+            .send();
+        match res {
+            Ok(r) if r.status().is_success() => serde_json::json!({ "ok": true }),
+            Ok(r) => serde_json::json!({ "ok": false, "status": r.status().as_u16() }),
+            Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
+        }
+    } else {
+        serde_json::json!({ "ok": false, "error": "slipstream is not running" })
+    };
+    let _ = dm_bridge::write_native_message(&mut stdout, &reply);
+}
