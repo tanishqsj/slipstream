@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crossbeam_channel::Sender;
-use dm_aria2::{Aria2Client, Aria2Config, Aria2Supervisor, EngineEvent, spawn_poller};
+use dm_aria2::{Aria2Client, Aria2Config, Aria2Supervisor, EngineEvent, PollerCommand, spawn_poller};
 use dm_bridge::{BridgeCommand, start_bridge};
 use dm_core::{
     AddDownloadRequest, DownloadItem, DownloadStatus, EngineHealth, EngineSnapshot, HotSwapRequest,
@@ -27,6 +27,7 @@ pub enum EngineCommand {
     HotSwap { item: DownloadItem, req: HotSwapRequest },
     SetSpeedLimit(SpeedLimit),
     UpdatePostProcess { id: String, opts: PostProcessOptions },
+    OpenFolder(PathBuf),
     Shutdown,
 }
 
@@ -108,7 +109,7 @@ impl EngineHandle {
                         };
 
                     let (event_tx, mut event_rx) = mpsc::channel::<EngineEvent>(64);
-                    let _poller = client.as_ref().map(|c| {
+                    let poller = client.as_ref().map(|c| {
                         spawn_poller(
                             c.clone(),
                             ws_url,
@@ -209,6 +210,9 @@ impl EngineHandle {
                                         }
                                     }
                                 }
+                                if let Some(p) = &poller {
+                                    p.send_cmd(PollerCommand::Upsert(item.clone()));
+                                }
                                 if let Some(s) = &storage {
                                     let _ = s.upsert_download(&item).await;
                                 }
@@ -223,10 +227,18 @@ impl EngineHandle {
                                     let _ = c.unpause(&gid).await;
                                 }
                             }
-                            EngineCommand::Remove { gid: Some(gid), .. } => {
-                                if let Some(c) = &client {
-                                    let _ = c.remove(&gid).await;
-                                    let _ = c.remove_download_result(&gid).await;
+                            EngineCommand::Remove { id, gid } => {
+                                if let Some(g) = gid
+                                    && let Some(c) = &client
+                                {
+                                    let _ = c.remove(&g).await;
+                                    let _ = c.remove_download_result(&g).await;
+                                }
+                                if let Some(p) = &poller {
+                                    p.send_cmd(PollerCommand::Remove(id.clone()));
+                                }
+                                if let Some(s) = &storage {
+                                    let _ = s.delete_download(&id).await;
                                 }
                             }
                             EngineCommand::HotSwap { item, req } => {
@@ -247,6 +259,13 @@ impl EngineHandle {
                                         )
                                         .await
                                     {
+                                        if let Some(p) = &poller {
+                                            p.send_cmd(PollerCommand::HotSwapped {
+                                                id: item.id.clone(),
+                                                new_url: req.new_url.clone(),
+                                                new_gid: new_gid.clone(),
+                                            });
+                                        }
                                         if let Some(s) = &storage {
                                             let _ = s
                                                 .update_after_hot_swap(&item.id, &req.new_url, &new_gid)
@@ -256,6 +275,9 @@ impl EngineHandle {
                                 }
                             }
                             EngineCommand::SetSpeedLimit(limit) => {
+                                if let Some(p) = &poller {
+                                    p.send_cmd(PollerCommand::SetSpeedLimit(limit));
+                                }
                                 if let Some(c) = &client {
                                     let _ = c.set_global_speed_limit(limit).await;
                                 }
@@ -265,10 +287,24 @@ impl EngineHandle {
                                         .await;
                                 }
                             }
-                            EngineCommand::UpdatePostProcess { .. } => {
-                                // Persisted on next snapshot flush or explicit download upsert.
+                            EngineCommand::UpdatePostProcess { id, opts } => {
+                                if let Some(p) = &poller {
+                                    p.send_cmd(PollerCommand::UpdatePostProcess {
+                                        id: id.clone(),
+                                        opts: opts.clone(),
+                                    });
+                                }
+                                if let Some(s) = &storage {
+                                    let _ = s.update_post_process(&id, &opts).await;
+                                }
+                            }
+                            EngineCommand::OpenFolder(path) => {
+                                open_in_explorer(path);
                             }
                             EngineCommand::Shutdown => {
+                                if let Some(p) = &poller {
+                                    p.stop();
+                                }
                                 if let Some(c) = &client {
                                     let _ = c.shutdown().await;
                                 }
@@ -290,6 +326,30 @@ impl EngineHandle {
     pub fn send(&self, cmd: EngineCommand) {
         let _ = self.tx.try_send(cmd);
     }
+}
+
+fn open_in_explorer(path: PathBuf) {
+    std::thread::Builder::new()
+        .name("dm-open-folder".into())
+        .spawn(move || {
+            #[cfg(windows)]
+            {
+                let mut cmd = std::process::Command::new("explorer.exe");
+                if path.is_file() {
+                    cmd.arg("/select,").arg(&path);
+                } else if path.is_dir() {
+                    cmd.arg(&path);
+                } else if let Some(parent) = path.parent().filter(|p| p.exists()) {
+                    cmd.arg(parent);
+                } else {
+                    return;
+                }
+                let _ = cmd.spawn();
+            }
+            #[cfg(not(windows))]
+            let _ = path;
+        })
+        .ok();
 }
 
 fn emit_unavailable(tx: &Sender<EngineSnapshot>, items: Vec<DownloadItem>, reason: String) {

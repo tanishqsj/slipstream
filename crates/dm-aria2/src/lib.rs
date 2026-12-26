@@ -6,7 +6,7 @@ pub mod rpc;
 pub mod supervisor;
 pub mod ws;
 
-pub use poller::{EngineEvent, PollerHandle, spawn_poller};
+pub use poller::{EngineEvent, PollerCommand, PollerHandle, spawn_poller};
 pub use rpc::{Aria2Client, RpcError, decorate_hd_status};
 pub use supervisor::{Aria2Config, Aria2Supervisor, RpcDescriptor, locate_aria2c};
 pub use ws::{Aria2Event, spawn_ws_listener};

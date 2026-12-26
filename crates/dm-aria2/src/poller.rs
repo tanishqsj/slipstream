@@ -12,8 +12,8 @@ use chrono::Utc;
 use crossbeam_channel::Sender;
 use dm_core::bitfield::{heatmap_to_segments, hex_to_buckets};
 use dm_core::{
-    DownloadItem, DownloadStatus, EngineHealth, EngineSnapshot, SpeedLimit, SpeedRingBuffer,
-    classify_category, extract_filename, is_link_expired_error,
+    DownloadItem, DownloadStatus, EngineHealth, EngineSnapshot, PostProcessOptions, SpeedLimit,
+    SpeedRingBuffer, classify_category, extract_filename, is_link_expired_error,
 };
 use dm_win32::{SleepLock, list_drives};
 use serde_json::Value;
@@ -29,11 +29,25 @@ pub enum EngineEvent {
     Failed(DownloadItem),
 }
 
+#[derive(Clone, Debug)]
+pub enum PollerCommand {
+    Upsert(DownloadItem),
+    Remove(String),
+    HotSwapped { id: String, new_url: String, new_gid: String },
+    UpdatePostProcess { id: String, opts: PostProcessOptions },
+    SetSpeedLimit(SpeedLimit),
+}
+
 pub struct PollerHandle {
     stop: Arc<AtomicBool>,
+    cmd_tx: mpsc::Sender<PollerCommand>,
 }
 
 impl PollerHandle {
+    pub fn send_cmd(&self, cmd: PollerCommand) {
+        let _ = self.cmd_tx.try_send(cmd);
+    }
+
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
     }
@@ -57,6 +71,7 @@ pub fn spawn_poller(
 ) -> PollerHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<PollerCommand>(128);
 
     tokio::spawn(async move {
         let mut ws_rx = spawn_ws_listener(ws_url);
@@ -64,6 +79,7 @@ pub fn spawn_poller(
             .into_iter()
             .map(|item| (item.id.clone(), item))
             .collect();
+        let mut removed_gids: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut global_history = SpeedRingBuffer::new();
         let mut speed_limit = initial_limit;
         let mut sleep_lock = SleepLock::new();
@@ -76,6 +92,47 @@ pub fn spawn_poller(
                 break;
             }
             tick += 1;
+
+            // Apply UI-initiated state mutations immediately so rows update before next RPC tick.
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                match cmd {
+                    PollerCommand::Upsert(item) => {
+                        if let Some(g) = &item.gid {
+                            removed_gids.remove(g);
+                        }
+                        by_id.insert(item.id.clone(), item);
+                    }
+                    PollerCommand::Remove(id) => {
+                        if let Some(removed) = by_id.remove(&id)
+                            && let Some(g) = removed.gid
+                        {
+                            removed_gids.insert(g);
+                        }
+                    }
+                    PollerCommand::HotSwapped { id, new_url, new_gid } => {
+                        removed_gids.remove(&new_gid);
+                        if let Some(item) = by_id.get_mut(&id) {
+                            if let Some(old_gid) = item.gid.take() {
+                                removed_gids.insert(old_gid);
+                            }
+                            item.url = new_url;
+                            item.gid = Some(new_gid);
+                            item.status = DownloadStatus::Active;
+                            item.error_message = None;
+                            item.updated_at = Utc::now();
+                        }
+                    }
+                    PollerCommand::UpdatePostProcess { id, opts } => {
+                        if let Some(item) = by_id.get_mut(&id) {
+                            item.post_process = opts;
+                            item.updated_at = Utc::now();
+                        }
+                    }
+                    PollerCommand::SetSpeedLimit(limit) => {
+                        speed_limit = limit;
+                    }
+                }
+            }
 
             // Drain any push notifications quickly before polling status deltas.
             while let Ok(ev) = ws_rx.try_recv() {
@@ -111,7 +168,7 @@ pub fn spawn_poller(
 
                 for raw in active.into_iter().chain(waiting).chain(stopped) {
                     let gid = raw.get("gid").and_then(Value::as_str).unwrap_or_default();
-                    if gid.is_empty() {
+                    if gid.is_empty() || removed_gids.contains(gid) {
                         continue;
                     }
                     let prev_status = by_id
@@ -191,7 +248,7 @@ pub fn spawn_poller(
         }
     });
 
-    PollerHandle { stop }
+    PollerHandle { stop, cmd_tx }
 }
 
 fn parse_u64(v: &Value, key: &str) -> u64 {

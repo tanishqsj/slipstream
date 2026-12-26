@@ -1,9 +1,10 @@
 //! Main GPUI window implementing the `rustyfiles`-matched Graphite/Mica/HyperGlass UI:
-//! - Custom frameless titlebar with native OS `WindowControlArea` buttons
-//! - Left sidebar: Queues, Types, and live Drives free space
-//! - Virtualized `uniform_list` download list (120 FPS even at 50,000 rows)
-//! - `Space`-toggled Inspector drawer (sparkline, 64-bucket heatmap, post-download flags, Hot-Swap URL)
-//! - `Ctrl+K` Command Palette / paste-URL trigger + Hot-Swap modal
+//! - Custom frameless titlebar with drag strictly on empty brand/spacer areas (never wrapping buttons)
+//! - Left sidebar: Queues, Types, and live Drives free space with usage bars
+//! - Virtualized `uniform_list` download list with selection highlight and inline row action buttons
+//! - `Space`-toggled Inspector drawer (sparkline, 64-bucket heatmap, interactive post-download toggles,
+//!   Pause/Resume, Open Folder, Hot-Swap URL, Remove)
+//! - Real editable text input modals for `Ctrl+K` Command Palette / Quick Paste, `Add Download`, and `Hot-Swap URL`
 //! - Bottom Status Center with speed, connections, sleep-lock, speed limit, `aria2c` health, and `rustyfiles` live-look badge
 
 pub mod widgets;
@@ -18,21 +19,40 @@ use dm_core::{
 use dm_win32::{ActiveMaterial, BackdropController, TaskbarState, set_taskbar_progress};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task, Window,
-    WindowControlArea, div, px, uniform_list,
+    AnyElement, ClipboardItem, Context, Entity, FocusHandle, Hsla, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task,
+    Window, WindowControlArea, div, px, rgb, uniform_list,
 };
 
 use crate::engine::EngineCommand;
-use crate::state::{ActiveModal, AppState};
+use crate::state::{ActiveModal, AddField, AppState};
 use crate::theme::ThemePalette;
-use crate::ui::widgets::{badge, chunk_heatmap, h_flex, progress_bar, speed_sparkline, v_flex};
+use crate::ui::widgets::{
+    badge, button, checkbox_row, chunk_heatmap, h_flex, progress_bar, row_action, speed_sparkline,
+    text_input_box, v_flex,
+};
 
 fn hwnd_of(window: &Window) -> isize {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
         Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
         _ => 0,
+    }
+}
+
+fn clipboard_text(cx: &gpui::App) -> String {
+    cx.read_from_clipboard()
+        .and_then(|c| c.text())
+        .map(|t| t.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn clipboard_url(cx: &gpui::App) -> String {
+    let t = clipboard_text(cx);
+    if dm_core::is_supported_url(&t) {
+        t
+    } else {
+        String::new()
     }
 }
 
@@ -50,6 +70,7 @@ impl SlipstreamWindow {
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&state, |_, _, cx| cx.notify()).detach();
         let focus = cx.focus_handle();
+        focus.focus(window, cx);
         let hwnd = hwnd_of(window);
         let mut backdrop = BackdropController::new();
         let look = state.read(cx).look.clone();
@@ -74,7 +95,6 @@ impl SlipstreamWindow {
                 let mut taskbar_state = TaskbarState::None;
 
                 st_for_pump.update(cx, |st, _| {
-                    // Drain latest engine snapshot (keep only newest to avoid UI queue buildup).
                     while let Ok(snap) = st.snapshot_rx.try_recv() {
                         taskbar_state = match snap.aggregate_progress() {
                             Some(p) => TaskbarState::Normal(p),
@@ -83,7 +103,6 @@ impl SlipstreamWindow {
                         st.snapshot = snap;
                         changed = true;
                     }
-                    // Drain browser bridge requests.
                     while let Ok(cmd) = st.bridge_rx.try_recv() {
                         match cmd {
                             BridgeCommand::Add(req) => {
@@ -97,7 +116,6 @@ impl SlipstreamWindow {
                         }
                         changed = true;
                     }
-                    // Drain live `rustyfiles` `look.json` updates.
                     while let Ok(next_look) = st.look_rx.try_recv() {
                         st.apply_look(next_look.clone());
                         look_changed = Some(next_look);
@@ -139,48 +157,127 @@ impl SlipstreamWindow {
         }
     }
 
-    fn handle_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
         let ctrl = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
+        let alt = ev.keystroke.modifiers.alt;
+        let modal_open = self.state.read(cx).has_text_modal();
 
-        if ctrl && key.eq_ignore_ascii_case("k") {
-            let clipboard = cx
-                .read_from_clipboard()
-                .and_then(|c| c.text())
-                .map(|t| t.trim().to_string())
-                .filter(|t| dm_core::is_supported_url(t))
-                .unwrap_or_default();
-            self.state.update(cx, |st, _| {
-                if !clipboard.is_empty() {
-                    st.open_add_modal(clipboard);
-                } else {
-                    st.modal = ActiveModal::CommandPalette {
-                        input: String::new(),
-                    };
+        if modal_open {
+            match key {
+                "escape" => {
+                    self.state.update(cx, |st, cx| {
+                        st.modal = ActiveModal::None;
+                        cx.notify();
+                    });
                 }
-            });
-            cx.notify();
+                "enter" => {
+                    self.state.update(cx, |st, cx| {
+                        st.submit_active_modal();
+                        cx.notify();
+                    });
+                }
+                "tab" => {
+                    self.state.update(cx, |st, cx| {
+                        st.next_field();
+                        cx.notify();
+                    });
+                }
+                "backspace" => {
+                    self.state.update(cx, |st, cx| {
+                        if ctrl {
+                            st.clear_active_input();
+                        } else {
+                            st.pop_char();
+                        }
+                        cx.notify();
+                    });
+                }
+                k if ctrl && k.eq_ignore_ascii_case("v") => {
+                    let clip = clipboard_text(cx);
+                    if !clip.is_empty() {
+                        self.state.update(cx, |st, cx| {
+                            st.push_text(&clip);
+                            cx.notify();
+                        });
+                    }
+                }
+                k if ctrl && k.eq_ignore_ascii_case("c") => {
+                    if let Some(val) = self.state.read(cx).active_input_value() {
+                        let copied = val.to_string();
+                        cx.write_to_clipboard(ClipboardItem::new_string(copied));
+                    }
+                }
+                k if ctrl && k.eq_ignore_ascii_case("u") => {
+                    self.state.update(cx, |st, cx| {
+                        st.clear_active_input();
+                        cx.notify();
+                    });
+                }
+                "space" if !ctrl && !alt => {
+                    self.state.update(cx, |st, cx| {
+                        st.push_text(" ");
+                        cx.notify();
+                    });
+                }
+                _ if !ctrl && !alt => {
+                    let typed = ev.keystroke.key_char.as_deref().or_else(|| {
+                        if key.chars().count() == 1 {
+                            Some(key)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(ch) = typed {
+                        self.state.update(cx, |st, cx| {
+                            st.push_text(ch);
+                            cx.notify();
+                        });
+                    }
+                }
+                _ => {}
+            }
             cx.stop_propagation();
             return;
         }
 
-        if key == "space" && !ctrl {
-            self.state.update(cx, |st, _| {
-                if matches!(st.modal, ActiveModal::None) {
-                    st.inspector_open = !st.inspector_open;
-                }
+        if ctrl && key.eq_ignore_ascii_case("k") {
+            let clip = clipboard_url(cx);
+            self.state.update(cx, |st, cx| {
+                st.open_command_palette(clip);
+                cx.notify();
             });
-            cx.notify();
+            self.focus.focus(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        if ctrl && key.eq_ignore_ascii_case("n") {
+            let clip = clipboard_url(cx);
+            self.state.update(cx, |st, cx| {
+                st.open_add_modal(clip);
+                cx.notify();
+            });
+            self.focus.focus(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        if key == "space" && !ctrl && !alt {
+            self.state.update(cx, |st, cx| {
+                st.inspector_open = !st.inspector_open;
+                cx.notify();
+            });
             cx.stop_propagation();
             return;
         }
 
         if key == "escape" {
-            self.state.update(cx, |st, _| {
+            self.state.update(cx, |st, cx| {
                 st.modal = ActiveModal::None;
                 st.settings_open = false;
+                cx.notify();
             });
-            cx.notify();
             cx.stop_propagation();
         }
     }
@@ -221,23 +318,31 @@ impl Render for SlipstreamWindow {
         let category_filter = st.category_filter;
         let linked = st.linked_to_rustyfiles;
         let modal = st.modal.clone();
+        let selected_id = st.selected_id.clone();
         let selected_item = st.selected_item().cloned();
         let filtered: Vec<_> = st.filtered_items().into_iter().cloned().collect();
         let state_for_list = self.state.clone();
         let active_mat = self.active_material;
         let font_family = SharedString::from(p.font_family.clone());
+        let focus_add = self.focus.clone();
+        let focus_cmd = self.focus.clone();
+        let focus_empty = self.focus.clone();
+        let focus_modal = self.focus.clone();
 
+        // Titlebar: ONLY the left brand strip and flexible center spacer carry `WindowControlArea::Drag`.
+        // All interactive buttons sit outside Drag regions so Windows delivers normal clicks.
         let titlebar = h_flex()
             .h(px(38.0))
             .w_full()
-            .px(px(12.0))
-            .justify_between()
             .border_b_1()
             .border_color(p.divider)
-            .window_control_area(WindowControlArea::Drag)
             .child(
                 h_flex()
+                    .id("title-drag-left")
+                    .h_full()
+                    .px(px(12.0))
                     .gap(px(8.0))
+                    .window_control_area(WindowControlArea::Drag)
                     .child(div().size(px(8.0)).rounded_full().bg(p.accent))
                     .child(
                         div()
@@ -252,35 +357,67 @@ impl Render for SlipstreamWindow {
                     )),
             )
             .child(
+                div()
+                    .id("title-drag-spacer")
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(
                 h_flex()
-                    .gap(px(8.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .gap(px(6.0))
+                    .pr(px(4.0))
+                    .child(button(
+                        "btn-add-url",
+                        format!("+ {}", s.add_download),
+                        true,
+                        &p,
+                        cx.listener({
+                            let f = focus_add.clone();
+                            move |this, _, window, cx| {
+                                let clip = clipboard_url(cx);
+                                this.state.update(cx, |st, cx| {
+                                    st.open_add_modal(clip);
+                                    cx.notify();
+                                });
+                                f.focus(window, cx);
+                            }
+                        }),
+                    ))
                     .child(
                         div()
                             .id("btn-cmd-k")
                             .px(px(10.0))
-                            .py(px(4.0))
+                            .py(px(5.0))
                             .rounded(px(6.0))
                             .border_1()
                             .border_color(p.border)
-                            .bg(p.card_bg.opacity(0.7))
+                            .bg(p.card_bg.opacity(0.75))
+                            .hover({
+                                let hover = p.hover;
+                                move |el| el.bg(hover)
+                            })
                             .cursor_pointer()
                             .text_size(px(p.px_scaled(11.5)))
                             .text_color(p.text_secondary)
                             .child(s.search_or_paste)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let clip = cx
-                                    .read_from_clipboard()
-                                    .and_then(|c| c.text())
-                                    .map(|t| t.trim().to_string())
-                                    .filter(|t| dm_core::is_supported_url(t))
-                                    .unwrap_or_default();
-                                this.state.update(cx, |st, _| st.open_add_modal(clip));
-                                cx.notify();
+                            .on_click(cx.listener({
+                                let f = focus_cmd.clone();
+                                move |this, _, window, cx| {
+                                    let clip = clipboard_url(cx);
+                                    this.state.update(cx, |st, cx| {
+                                        st.open_command_palette(clip);
+                                        cx.notify();
+                                    });
+                                    f.focus(window, cx);
+                                }
                             })),
                     )
-                    .child(win_button("win-min", "—", WindowControlArea::Min, &p))
-                    .child(win_button("win-max", "□", WindowControlArea::Max, &p))
-                    .child(win_button("win-close", "×", WindowControlArea::Close, &p)),
+                    .child(win_button("win-min", "—", WindowControlArea::Min, false, &p))
+                    .child(win_button("win-max", "□", WindowControlArea::Max, false, &p))
+                    .child(win_button("win-close", "×", WindowControlArea::Close, true, &p)),
             );
 
         let sidebar = v_flex()
@@ -288,30 +425,42 @@ impl Render for SlipstreamWindow {
             .h_full()
             .flex_shrink_0()
             .p(px(10.0))
-            .gap(px(12.0))
+            .gap(px(10.0))
             .border_r_1()
             .border_color(p.divider)
             .bg(p.sidebar_bg)
             .child(sidebar_section_header(s.queues, &p))
-            .child(queue_row("q-all", s.all, all_n, queue_filter == QueueFilter::All && category_filter.is_none(), &p, self.state.clone(), QueueFilter::All, None, cx))
-            .child(queue_row("q-act", s.active, active_n, queue_filter == QueueFilter::Active, &p, self.state.clone(), QueueFilter::Active, None, cx))
-            .child(queue_row("q-pau", s.paused, paused_n, queue_filter == QueueFilter::Paused, &p, self.state.clone(), QueueFilter::Paused, None, cx))
-            .child(queue_row("q-don", s.done, done_n, queue_filter == QueueFilter::Complete, &p, self.state.clone(), QueueFilter::Complete, None, cx))
-            .child(queue_row("q-fai", s.failed, failed_n, queue_filter == QueueFilter::Failed, &p, self.state.clone(), QueueFilter::Failed, None, cx))
+            .child(queue_row("q-all", s.all, all_n, queue_filter == QueueFilter::All && category_filter.is_none(), &p, self.state.clone(), QueueFilter::All, None))
+            .child(queue_row("q-act", s.active, active_n, queue_filter == QueueFilter::Active, &p, self.state.clone(), QueueFilter::Active, None))
+            .child(queue_row("q-pau", s.paused, paused_n, queue_filter == QueueFilter::Paused, &p, self.state.clone(), QueueFilter::Paused, None))
+            .child(queue_row("q-don", s.done, done_n, queue_filter == QueueFilter::Complete, &p, self.state.clone(), QueueFilter::Complete, None))
+            .child(queue_row("q-fai", s.failed, failed_n, queue_filter == QueueFilter::Failed, &p, self.state.clone(), QueueFilter::Failed, None))
             .child(sidebar_section_header(s.types, &p))
-            .child(queue_row("c-arc", s.archives, 0, category_filter == Some(FileCategory::Archives), &p, self.state.clone(), QueueFilter::All, Some(FileCategory::Archives), cx))
-            .child(queue_row("c-med", s.media, 0, category_filter == Some(FileCategory::Media), &p, self.state.clone(), QueueFilter::All, Some(FileCategory::Media), cx))
-            .child(queue_row("c-sof", s.software, 0, category_filter == Some(FileCategory::Software), &p, self.state.clone(), QueueFilter::All, Some(FileCategory::Software), cx))
+            .child(queue_row("c-arc", s.archives, 0, category_filter == Some(FileCategory::Archives), &p, self.state.clone(), QueueFilter::All, Some(FileCategory::Archives)))
+            .child(queue_row("c-med", s.media, 0, category_filter == Some(FileCategory::Media), &p, self.state.clone(), QueueFilter::All, Some(FileCategory::Media)))
+            .child(queue_row("c-sof", s.software, 0, category_filter == Some(FileCategory::Software), &p, self.state.clone(), QueueFilter::All, Some(FileCategory::Software)))
             .child(sidebar_section_header(s.drives, &p))
             .children(snapshot.drives.iter().map(|d| {
-                h_flex()
+                let used = if d.total_bytes > 0 {
+                    ((d.total_bytes.saturating_sub(d.free_bytes)) as f64 / d.total_bytes as f64)
+                        .clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                let bar_fill = if used > 0.90 { p.danger } else { p.accent };
+                v_flex()
                     .px(px(8.0))
                     .py(px(3.0))
-                    .justify_between()
-                    .text_size(px(p.px_scaled(11.5)))
-                    .text_color(p.text_secondary)
-                    .child(d.root.clone())
-                    .child(format!("{} {}", format_bytes(d.free_bytes), s.free))
+                    .gap(px(4.0))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .text_size(px(p.px_scaled(11.5)))
+                            .text_color(p.text_secondary)
+                            .child(d.root.clone())
+                            .child(format!("{} {}", format_bytes(d.free_bytes), s.free)),
+                    )
+                    .child(progress_bar(used, bar_fill, p.divider, 3.0))
             }));
 
         let list_count = filtered.len();
@@ -321,9 +470,30 @@ impl Render for SlipstreamWindow {
                 .flex_1()
                 .items_center()
                 .justify_center()
-                .text_size(px(p.px_scaled(13.0)))
-                .text_color(p.text_tertiary)
-                .child(s.empty_downloads)
+                .gap(px(14.0))
+                .child(
+                    div()
+                        .text_size(px(p.px_scaled(13.0)))
+                        .text_color(p.text_tertiary)
+                        .child(s.empty_downloads),
+                )
+                .child(button(
+                    "empty-add-btn",
+                    format!("+ {}", s.add_download),
+                    true,
+                    &p,
+                    cx.listener({
+                        let f = focus_empty.clone();
+                        move |this, _, window, cx| {
+                            let clip = clipboard_url(cx);
+                            this.state.update(cx, |st, cx| {
+                                st.open_add_modal(clip);
+                                cx.notify();
+                            });
+                            f.focus(window, cx);
+                        }
+                    }),
+                ))
                 .into_any_element()
         } else {
             let items_arc = filtered;
@@ -334,25 +504,45 @@ impl Render for SlipstreamWindow {
                     let mut rows = Vec::with_capacity(range.len());
                     for idx in range {
                         let item = &items_arc[idx];
+                        let is_selected = selected_id.as_deref() == Some(item.id.as_str());
                         let is_expired = item.status == DownloadStatus::LinkExpired;
+                        let is_paused = item.status == DownloadStatus::Paused;
+                        let is_done = item.status == DownloadStatus::Complete;
                         let fill = match item.status {
                             DownloadStatus::Complete => list_palette.success,
                             DownloadStatus::LinkExpired | DownloadStatus::Error => list_palette.danger,
                             DownloadStatus::Paused => list_palette.warning,
                             _ => list_palette.accent,
                         };
+                        let hover = list_palette.hover;
                         let st_click = state_for_list.clone();
                         let row_id = item.id.clone();
+
+                        let st_toggle = state_for_list.clone();
+                        let toggle_item = item.clone();
+                        let st_swap = state_for_list.clone();
+                        let swap_id = item.id.clone();
+                        let swap_name = item.name.clone();
+                        let st_open = state_for_list.clone();
+                        let open_path = item.dest_path();
+                        let st_rm = state_for_list.clone();
+                        let rm_id = item.id.clone();
+                        let rm_gid = item.gid.clone();
+
                         rows.push(
-                            v_flex()
+                            h_flex()
                                 .id(SharedString::from(format!("dl-{row_id}")))
                                 .w_full()
-                                .h(px(62.0))
-                                .px(px(14.0))
-                                .py(px(8.0))
-                                .gap(px(5.0))
+                                .h(px(66.0))
+                                .items_stretch()
                                 .border_b_1()
                                 .border_color(list_palette.divider)
+                                .bg(if is_selected {
+                                    list_palette.selection
+                                } else {
+                                    list_palette.sidebar_bg
+                                })
+                                .hover(move |el| el.bg(hover))
                                 .cursor_pointer()
                                 .on_click(move |_, _, cx| {
                                     st_click.update(cx, |st, cx| {
@@ -361,47 +551,133 @@ impl Render for SlipstreamWindow {
                                     });
                                 })
                                 .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .gap(px(8.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(list_palette.px_scaled(13.0)))
-                                                .text_color(list_palette.text)
-                                                .child(item.name.clone()),
-                                        )
+                                    div()
+                                        .w(px(3.0))
+                                        .h_full()
+                                        .bg(if is_selected {
+                                            list_palette.accent
+                                        } else {
+                                            list_palette.sidebar_bg
+                                        }),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .px(px(12.0))
+                                        .py(px(8.0))
+                                        .gap(px(5.0))
                                         .child(
                                             h_flex()
+                                                .justify_between()
                                                 .gap(px(8.0))
-                                                .when(is_expired, |el| {
-                                                    el.child(badge(
-                                                        "Link Expired",
-                                                        list_palette.text,
-                                                        list_palette.danger.opacity(0.35),
-                                                    ))
-                                                })
                                                 .child(
                                                     div()
-                                                        .text_size(px(list_palette.px_scaled(12.0)))
-                                                        .text_color(list_palette.text_secondary)
-                                                        .child(format_speed(item.speed_bps)),
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .overflow_hidden()
+                                                        .text_size(px(list_palette.px_scaled(13.0)))
+                                                        .text_color(list_palette.text)
+                                                        .child(item.name.clone()),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .flex_shrink_0()
+                                                        .gap(px(6.0))
+                                                        .when(is_expired, |el| {
+                                                            el.child(badge(
+                                                                "Link Expired",
+                                                                list_palette.text,
+                                                                list_palette.danger.opacity(0.35),
+                                                            ))
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(list_palette.px_scaled(12.0)))
+                                                                .text_color(list_palette.text_secondary)
+                                                                .child(format_speed(item.speed_bps)),
+                                                        )
+                                                        .when(!is_done, |el| {
+                                                            el.child(row_action(
+                                                                format!("r-tog-{}", toggle_item.id),
+                                                                if is_paused { "▶" } else { "⏸" },
+                                                                list_palette.text_secondary,
+                                                                list_palette.card_bg.opacity(0.6),
+                                                                hover,
+                                                                move |_, _, cx| {
+                                                                    let st = st_toggle.read(cx);
+                                                                    if is_paused {
+                                                                        st.engine.send(EngineCommand::Resume {
+                                                                            id: toggle_item.id.clone(),
+                                                                            gid: toggle_item.gid.clone(),
+                                                                        });
+                                                                    } else {
+                                                                        st.engine.send(EngineCommand::Pause {
+                                                                            id: toggle_item.id.clone(),
+                                                                            gid: toggle_item.gid.clone(),
+                                                                        });
+                                                                    }
+                                                                },
+                                                            ))
+                                                        })
+                                                        .when(is_expired, |el| {
+                                                            el.child(row_action(
+                                                                format!("r-swap-{swap_id}"),
+                                                                "↻",
+                                                                list_palette.accent_text,
+                                                                list_palette.accent,
+                                                                list_palette.accent.opacity(0.85),
+                                                                move |_, _, cx| {
+                                                                    st_swap.update(cx, |st, cx| {
+                                                                        st.open_hot_swap(swap_id.clone(), swap_name.clone());
+                                                                        cx.notify();
+                                                                    });
+                                                                },
+                                                            ))
+                                                        })
+                                                        .child(row_action(
+                                                            format!("r-open-{}", item.id),
+                                                            "Open",
+                                                            list_palette.text_secondary,
+                                                            list_palette.card_bg.opacity(0.6),
+                                                            hover,
+                                                            move |_, _, cx| {
+                                                                st_open
+                                                                    .read(cx)
+                                                                    .engine
+                                                                    .send(EngineCommand::OpenFolder(open_path.clone()));
+                                                            },
+                                                        ))
+                                                        .child(row_action(
+                                                            format!("r-rm-{rm_id}"),
+                                                            "×",
+                                                            list_palette.danger,
+                                                            list_palette.card_bg.opacity(0.6),
+                                                            list_palette.danger.opacity(0.22),
+                                                            move |_, _, cx| {
+                                                                st_rm.read(cx).engine.send(EngineCommand::Remove {
+                                                                    id: rm_id.clone(),
+                                                                    gid: rm_gid.clone(),
+                                                                });
+                                                            },
+                                                        )),
                                                 ),
+                                        )
+                                        .child(progress_bar(item.progress(), fill, list_palette.divider, 5.0))
+                                        .child(
+                                            h_flex()
+                                                .justify_between()
+                                                .text_size(px(list_palette.px_scaled(11.0)))
+                                                .text_color(list_palette.text_tertiary)
+                                                .child(format!(
+                                                    "{} • {}/{} CN • ETA {}",
+                                                    item.dir.display(),
+                                                    item.connections,
+                                                    item.max_connections,
+                                                    format_eta(item.eta_seconds())
+                                                ))
+                                                .child(format!("{}%", (item.progress() * 100.0).round() as u32)),
                                         ),
-                                )
-                                .child(progress_bar(item.progress(), fill, list_palette.divider, 5.0))
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .text_size(px(list_palette.px_scaled(11.0)))
-                                        .text_color(list_palette.text_tertiary)
-                                        .child(format!(
-                                            "{} • {}/{} CN • ETA {}",
-                                            item.dir.display(),
-                                            item.connections,
-                                            item.max_connections,
-                                            format_eta(item.eta_seconds())
-                                        ))
-                                        .child(format!("{}%", (item.progress() * 100.0).round() as u32)),
                                 ),
                         );
                     }
@@ -415,7 +691,7 @@ impl Render for SlipstreamWindow {
 
         let inspector = inspector_open.then(|| {
             let mut panel = v_flex()
-                .w(px(290.0))
+                .w(px(296.0))
                 .h_full()
                 .flex_shrink_0()
                 .p(px(12.0))
@@ -426,9 +702,16 @@ impl Render for SlipstreamWindow {
                 .child(sidebar_section_header(s.inspector, &p));
 
             if let Some(item) = selected_item {
+                let it_id_shrink = item.id.clone();
+                let it_id_verify = item.id.clone();
+                let it_open_path = item.dest_path();
+                let it_rm_id = item.id.clone();
+                let it_rm_gid = item.gid.clone();
+
                 panel = panel
                     .child(
                         div()
+                            .overflow_hidden()
                             .text_size(px(p.px_scaled(13.5)))
                             .text_color(p.text)
                             .child(item.name.clone()),
@@ -438,38 +721,59 @@ impl Render for SlipstreamWindow {
                             .text_size(px(p.px_scaled(11.5)))
                             .text_color(p.text_secondary)
                             .child(format!(
-                                "{} • {} CN",
+                                "{} / {} • {} CN",
+                                format_bytes(item.completed_bytes),
                                 format_bytes(item.total_bytes),
                                 item.max_connections
                             )),
                     )
+                    .when(item.error_message.is_some(), |el| {
+                        el.child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(px(6.0))
+                                .bg(p.danger.opacity(0.18))
+                                .text_size(px(p.px_scaled(11.5)))
+                                .text_color(p.danger)
+                                .child(item.error_message.clone().unwrap_or_default()),
+                        )
+                    })
                     .child(sidebar_section_header(s.speed_graph, &p))
                     .child(speed_sparkline(&item.speed_history.normalized(), &p, 56.0))
                     .child(sidebar_section_header(s.chunk_heatmap, &p))
                     .child(chunk_heatmap(&item.heatmap, &p))
                     .child(sidebar_section_header(s.post_download, &p))
-                    .child(
-                        v_flex()
-                            .gap(px(4.0))
-                            .text_size(px(p.px_scaled(12.0)))
-                            .text_color(p.text_secondary)
-                            .child(format!(
-                                "{} {}",
-                                if item.post_process.shrink_in_place { "☑" } else { "☐" },
-                                s.shrink_in_place
-                            ))
-                            .child(format!(
-                                "{} {}",
-                                if item.post_process.verify_sha256 { "☑" } else { "☐" },
-                                s.verify_sha256
-                            )),
-                    )
+                    .child(checkbox_row(
+                        "insp-shrink",
+                        s.shrink_in_place,
+                        item.post_process.shrink_in_place,
+                        &p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.state.update(cx, |st, cx| {
+                                st.toggle_post_process(&it_id_shrink, true, false);
+                                cx.notify();
+                            });
+                        }),
+                    ))
+                    .child(checkbox_row(
+                        "insp-verify",
+                        s.verify_sha256,
+                        item.post_process.verify_sha256,
+                        &p,
+                        cx.listener(move |this, _, _, cx| {
+                            this.state.update(cx, |st, cx| {
+                                st.toggle_post_process(&it_id_verify, false, true);
+                                cx.notify();
+                            });
+                        }),
+                    ))
                     .child(
                         h_flex()
                             .gap(px(6.0))
-                            .child(action_button(
+                            .child(button(
                                 "btn-pause-resume",
                                 if item.status == DownloadStatus::Paused { s.resume } else { s.pause },
+                                false,
                                 &p,
                                 cx.listener({
                                     let it = item.clone();
@@ -489,17 +793,56 @@ impl Render for SlipstreamWindow {
                                     }
                                 }),
                             ))
-                            .child(action_button(
+                            .child(button(
+                                "btn-open-folder",
+                                s.open_folder,
+                                false,
+                                &p,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.state
+                                        .read(cx)
+                                        .engine
+                                        .send(EngineCommand::OpenFolder(it_open_path.clone()));
+                                }),
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(6.0))
+                            .child(button(
                                 "btn-hotswap",
                                 s.hot_swap_url,
+                                item.status == DownloadStatus::LinkExpired,
                                 &p,
                                 cx.listener({
                                     let id = item.id.clone();
                                     let name = item.name.clone();
-                                    move |this, _, _, cx| {
-                                        this.state.update(cx, |st, _| st.open_hot_swap(id.clone(), name.clone()));
-                                        cx.notify();
+                                    let f = self.focus.clone();
+                                    move |this, _, window, cx| {
+                                        this.state.update(cx, |st, cx| {
+                                            st.open_hot_swap(id.clone(), name.clone());
+                                            cx.notify();
+                                        });
+                                        f.focus(window, cx);
                                     }
+                                }),
+                            ))
+                            .child(button(
+                                "btn-remove",
+                                s.cancel,
+                                false,
+                                &p,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.state.update(cx, |st, cx| {
+                                        st.engine.send(EngineCommand::Remove {
+                                            id: it_rm_id.clone(),
+                                            gid: it_rm_gid.clone(),
+                                        });
+                                        if st.selected_id.as_deref() == Some(it_rm_id.as_str()) {
+                                            st.selected_id = None;
+                                        }
+                                        cx.notify();
+                                    });
                                 }),
                             )),
                     );
@@ -545,7 +888,14 @@ impl Render for SlipstreamWindow {
                     .child(
                         div()
                             .id("status-limit")
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
                             .cursor_pointer()
+                            .hover({
+                                let hover = p.hover;
+                                move |el| el.bg(hover)
+                            })
                             .child(format!("{}: {limit_text}", s.limit))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.state.read(cx).cycle_speed_limit();
@@ -559,7 +909,7 @@ impl Render for SlipstreamWindow {
                     .child(health_label),
             );
 
-        let overlay = render_modal(&modal, &p, s, self.state.clone(), cx);
+        let overlay = render_modal(&modal, &p, s, self.state.clone(), focus_modal);
 
         v_flex()
             .relative()
@@ -594,17 +944,17 @@ fn win_button(
     id: &'static str,
     label: &'static str,
     area: WindowControlArea,
+    is_close: bool,
     p: &ThemePalette,
 ) -> impl IntoElement {
-    let hover = p.hover;
+    let hover: Hsla = if is_close { rgb(0xC42B1C).into() } else { p.hover };
     div()
         .id(id)
-        .w(px(34.0))
-        .h(px(26.0))
+        .w(px(36.0))
+        .h_full()
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(4.0))
         .text_size(px(12.0))
         .text_color(p.text_secondary)
         .hover(move |s| s.bg(hover))
@@ -630,7 +980,6 @@ fn queue_row(
     state: Entity<AppState>,
     queue: QueueFilter,
     category: Option<FileCategory>,
-    _cx: &mut Context<SlipstreamWindow>,
 ) -> impl IntoElement {
     let hover = p.hover;
     h_flex()
@@ -662,167 +1011,487 @@ fn queue_row(
         })
 }
 
-fn action_button(
-    id: &'static str,
-    label: &'static str,
-    p: &ThemePalette,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    let hover = p.hover;
-    div()
-        .id(id)
-        .px(px(10.0))
-        .py(px(5.0))
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(p.border)
-        .bg(p.card_bg)
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover))
-        .text_size(px(p.px_scaled(12.0)))
-        .text_color(p.text)
-        .on_click(on_click)
-        .child(label)
-}
-
 fn render_modal(
     modal: &ActiveModal,
     p: &ThemePalette,
     s: dm_core::Strings,
     state: Entity<AppState>,
-    _cx: &mut Context<SlipstreamWindow>,
-) -> Option<AnyElement> {
-    match modal {
-        ActiveModal::None => None,
-        ActiveModal::CommandPalette { .. } => {
+    focus: FocusHandle,
+) -> Vec<AnyElement> {
+    if matches!(modal, ActiveModal::None) {
+        return Vec::new();
+    }
+
+    let st_scrim = state.clone();
+    let scrim_bg: Hsla = rgb(0x000000).into();
+    let scrim = div()
+        .id("modal-scrim")
+        .absolute()
+        .inset_0()
+        .bg(scrim_bg.opacity(0.45))
+        .on_click(move |_, _, cx| {
+            st_scrim.update(cx, |st, cx| {
+                st.modal = ActiveModal::None;
+                cx.notify();
+            });
+        })
+        .into_any_element();
+
+    let card = match modal {
+        ActiveModal::None => unreachable!(),
+        ActiveModal::CommandPalette { input, error } => {
+            let st_focus = state.clone();
+            let f_input = focus.clone();
+            let st_paste = state.clone();
+            let f_paste = focus.clone();
+            let st_clear = state.clone();
+            let st_go = state.clone();
+            let st_add = state.clone();
+            let f_add = focus.clone();
+            let st_insp = state.clone();
+            let st_lim = state.clone();
             let st_close = state.clone();
-            Some(
-                v_flex()
-                    .absolute()
-                    .top(px(64.0))
-                    .left(px(280.0))
-                    .w(px(520.0))
-                    .p(px(16.0))
-                    .gap(px(10.0))
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_color(p.border)
-                    .bg(p.card_bg)
-                    .child(div().text_color(p.text).child(s.search_or_paste))
-                    .child(
-                        div()
-                            .text_size(px(p.px_scaled(12.0)))
-                            .text_color(p.text_secondary)
-                            .child("Tip: copy a URL and press Ctrl+K to prefill Add Download."),
-                    )
-                    .child(action_button("palette-close", s.cancel, p, move |_, _, cx| {
-                        st_close.update(cx, |st, cx| {
-                            st.modal = ActiveModal::None;
+
+            v_flex()
+                .absolute()
+                .top(px(72.0))
+                .left(px(280.0))
+                .right(px(280.0))
+                .p(px(16.0))
+                .gap(px(10.0))
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(p.border)
+                .bg(p.card_bg)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(p.px_scaled(14.0)))
+                                .text_color(p.text)
+                                .child(s.search_or_paste),
+                        )
+                        .child(row_action(
+                            "pal-x",
+                            "Esc",
+                            p.text_tertiary,
+                            p.content_bg,
+                            p.hover,
+                            move |_, _, cx| {
+                                st_close.update(cx, |st, cx| {
+                                    st.modal = ActiveModal::None;
+                                    cx.notify();
+                                });
+                            },
+                        )),
+                )
+                .child(text_input_box(
+                    "pal-input",
+                    input,
+                    "Paste https:// or magnet:? URL to download, or type to filter…",
+                    true,
+                    p,
+                    move |_, window, cx| {
+                        f_input.focus(window, cx);
+                        let _ = &st_focus;
+                    },
+                    move |_, window, cx| {
+                        let clip = clipboard_text(cx);
+                        if !clip.is_empty() {
+                            st_paste.update(cx, |st, cx| {
+                                st.clear_active_input();
+                                st.push_text(&clip);
+                                cx.notify();
+                            });
+                        }
+                        f_paste.focus(window, cx);
+                    },
+                    move |_, _, cx| {
+                        st_clear.update(cx, |st, cx| {
+                            st.clear_active_input();
                             cx.notify();
                         });
-                    }))
-                    .into_any_element(),
-            )
-        }
-        ActiveModal::AddUrl { url, shrink_in_place, verify_sha256 } => {
-            let (u, sip, vsha) = (url.clone(), *shrink_in_place, *verify_sha256);
-            let st_ok = state.clone();
-            let st_cancel = state.clone();
-            Some(
-                v_flex()
-                    .absolute()
-                    .top(px(90.0))
-                    .left(px(280.0))
-                    .w(px(520.0))
-                    .p(px(16.0))
-                    .gap(px(10.0))
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_color(p.border)
-                    .bg(p.card_bg)
-                    .child(div().text_color(p.text).child(s.add_download))
-                    .child(
+                    },
+                ))
+                .when(error.is_some(), |el| {
+                    el.child(
                         div()
-                            .p(px(8.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(p.border)
-                            .bg(p.content_bg)
-                            .text_size(px(p.px_scaled(12.0)))
-                            .text_color(p.text_secondary)
-                            .child(if u.is_empty() {
-                                "Copy an http/https/magnet URL to the clipboard and press Ctrl+K.".to_string()
-                            } else {
-                                u.clone()
-                            }),
+                            .text_size(px(p.px_scaled(11.5)))
+                            .text_color(p.danger)
+                            .child(error.clone().unwrap_or_default()),
                     )
-                    .child(
-                        h_flex()
-                            .gap(px(8.0))
-                            .child(action_button("add-confirm", s.add_download, p, move |_, _, cx| {
-                                st_ok.update(cx, |st, cx| {
-                                    st.submit_add_url(u.clone(), sip, vsha);
-                                    cx.notify();
-                                });
-                            }))
-                            .child(action_button("add-cancel", s.cancel, p, move |_, _, cx| {
-                                st_cancel.update(cx, |st, cx| {
-                                    st.modal = ActiveModal::None;
-                                    cx.notify();
-                                });
-                            })),
-                    )
-                    .into_any_element(),
-            )
-        }
-        ActiveModal::HotSwap { id, name, new_url } => {
-            let (id_c, url_c) = (id.clone(), new_url.clone());
-            let st_ok = state.clone();
-            let st_cancel = state.clone();
-            Some(
-                v_flex()
-                    .absolute()
-                    .top(px(90.0))
-                    .left(px(280.0))
-                    .w(px(520.0))
-                    .p(px(16.0))
-                    .gap(px(10.0))
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_color(p.border)
-                    .bg(p.card_bg)
-                    .child(div().text_color(p.text).child(format!("{}: {name}", s.hot_swap_url)))
-                    .child(
-                        div()
-                            .text_size(px(p.px_scaled(12.0)))
-                            .text_color(p.text_secondary)
-                            .child("Copy the refreshed signed CDN link to clipboard, then confirm."),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(px(8.0))
-                            .child(action_button("swap-confirm", s.hot_swap_url, p, move |_, _, cx| {
-                                let fresh = if url_c.is_empty() {
-                                    cx.read_from_clipboard()
-                                        .and_then(|c| c.text())
-                                        .unwrap_or_default()
-                                } else {
-                                    url_c.clone()
+                })
+                .child(
+                    div()
+                        .text_size(px(p.px_scaled(11.0)))
+                        .text_color(p.text_tertiary)
+                        .child("Press Enter to start downloading a URL, Ctrl+V to paste, or choose a quick action:"),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(6.0))
+                        .child(button("pal-dl", s.add_download, true, p, move |_, _, cx| {
+                            st_go.update(cx, |st, cx| {
+                                st.submit_active_modal();
+                                cx.notify();
+                            });
+                        }))
+                        .child(button("pal-full", "Full Options…", false, p, move |_, window, cx| {
+                            let clip = clipboard_url(cx);
+                            st_add.update(cx, |st, cx| {
+                                let existing = match &st.modal {
+                                    ActiveModal::CommandPalette { input, .. } if !input.trim().is_empty() => {
+                                        input.clone()
+                                    }
+                                    _ => clip,
                                 };
-                                st_ok.update(cx, |st, cx| {
-                                    st.submit_hot_swap(id_c.clone(), fresh);
-                                    cx.notify();
-                                });
-                            }))
-                            .child(action_button("swap-cancel", s.cancel, p, move |_, _, cx| {
-                                st_cancel.update(cx, |st, cx| {
-                                    st.modal = ActiveModal::None;
-                                    cx.notify();
-                                });
-                            })),
-                    )
-                    .into_any_element(),
-            )
+                                st.open_add_modal(existing);
+                                cx.notify();
+                            });
+                            f_add.focus(window, cx);
+                        }))
+                        .child(button("pal-insp", "Toggle Inspector", false, p, move |_, _, cx| {
+                            st_insp.update(cx, |st, cx| {
+                                st.inspector_open = !st.inspector_open;
+                                st.modal = ActiveModal::None;
+                                cx.notify();
+                            });
+                        }))
+                        .child(button("pal-lim", "Cycle Limit", false, p, move |_, _, cx| {
+                            st_lim.update(cx, |st, cx| {
+                                st.cycle_speed_limit();
+                                st.modal = ActiveModal::None;
+                                cx.notify();
+                            });
+                        })),
+                )
+                .into_any_element()
         }
-    }
+        ActiveModal::AddUrl {
+            url,
+            filename,
+            expected_sha256,
+            shrink_in_place,
+            verify_sha256,
+            focused,
+            error,
+        } => {
+            let st_f_url = state.clone();
+            let f_url = focus.clone();
+            let st_p_url = state.clone();
+            let f_p_url = focus.clone();
+            let st_c_url = state.clone();
+
+            let st_f_name = state.clone();
+            let f_name = focus.clone();
+            let st_p_name = state.clone();
+            let f_p_name = focus.clone();
+            let st_c_name = state.clone();
+
+            let st_f_sha = state.clone();
+            let f_sha = focus.clone();
+            let st_p_sha = state.clone();
+            let f_p_sha = focus.clone();
+            let st_c_sha = state.clone();
+
+            let st_chk_shrink = state.clone();
+            let st_chk_verify = state.clone();
+            let st_ok = state.clone();
+            let st_cancel = state.clone();
+
+            v_flex()
+                .absolute()
+                .top(px(72.0))
+                .left(px(260.0))
+                .right(px(260.0))
+                .p(px(18.0))
+                .gap(px(10.0))
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(p.border)
+                .bg(p.card_bg)
+                .child(
+                    div()
+                        .text_size(px(p.px_scaled(14.5)))
+                        .text_color(p.text)
+                        .child(s.add_download),
+                )
+                .child(sidebar_section_header("DOWNLOAD URL (HTTP / HTTPS / MAGNET)", p))
+                .child(text_input_box(
+                    "add-url-input",
+                    url,
+                    "https://example.com/file.zip or magnet:?xt=urn:btih:…",
+                    *focused == AddField::Url,
+                    p,
+                    move |_, window, cx| {
+                        st_f_url.update(cx, |st, cx| {
+                            if let ActiveModal::AddUrl { focused, .. } = &mut st.modal {
+                                *focused = AddField::Url;
+                            }
+                            cx.notify();
+                        });
+                        f_url.focus(window, cx);
+                    },
+                    move |_, window, cx| {
+                        let clip = clipboard_text(cx);
+                        if !clip.is_empty() {
+                            st_p_url.update(cx, |st, cx| {
+                                if let ActiveModal::AddUrl { url, focused, error, .. } = &mut st.modal {
+                                    *url = clip;
+                                    *focused = AddField::Url;
+                                    *error = None;
+                                }
+                                cx.notify();
+                            });
+                        }
+                        f_p_url.focus(window, cx);
+                    },
+                    move |_, _, cx| {
+                        st_c_url.update(cx, |st, cx| {
+                            if let ActiveModal::AddUrl { url, error, .. } = &mut st.modal {
+                                url.clear();
+                                *error = None;
+                            }
+                            cx.notify();
+                        });
+                    },
+                ))
+                .child(sidebar_section_header("SAVE AS FILENAME (OPTIONAL)", p))
+                .child(text_input_box(
+                    "add-name-input",
+                    filename,
+                    "Leave empty to auto-detect from URL",
+                    *focused == AddField::Filename,
+                    p,
+                    move |_, window, cx| {
+                        st_f_name.update(cx, |st, cx| {
+                            if let ActiveModal::AddUrl { focused, .. } = &mut st.modal {
+                                *focused = AddField::Filename;
+                            }
+                            cx.notify();
+                        });
+                        f_name.focus(window, cx);
+                    },
+                    move |_, window, cx| {
+                        let clip = clipboard_text(cx);
+                        if !clip.is_empty() {
+                            st_p_name.update(cx, |st, cx| {
+                                if let ActiveModal::AddUrl { filename, focused, .. } = &mut st.modal {
+                                    *filename = clip;
+                                    *focused = AddField::Filename;
+                                }
+                                cx.notify();
+                            });
+                        }
+                        f_p_name.focus(window, cx);
+                    },
+                    move |_, _, cx| {
+                        st_c_name.update(cx, |st, cx| {
+                            if let ActiveModal::AddUrl { filename, .. } = &mut st.modal {
+                                filename.clear();
+                            }
+                            cx.notify();
+                        });
+                    },
+                ))
+                .child(
+                    h_flex()
+                        .gap(px(14.0))
+                        .child(checkbox_row(
+                            "add-chk-shrink",
+                            s.shrink_in_place,
+                            *shrink_in_place,
+                            p,
+                            move |_, _, cx| {
+                                st_chk_shrink.update(cx, |st, cx| {
+                                    if let ActiveModal::AddUrl { shrink_in_place, .. } = &mut st.modal {
+                                        *shrink_in_place = !*shrink_in_place;
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .child(checkbox_row(
+                            "add-chk-verify",
+                            s.verify_sha256,
+                            *verify_sha256,
+                            p,
+                            move |_, _, cx| {
+                                st_chk_verify.update(cx, |st, cx| {
+                                    if let ActiveModal::AddUrl { verify_sha256, focused, .. } = &mut st.modal {
+                                        *verify_sha256 = !*verify_sha256;
+                                        if !*verify_sha256 && *focused == AddField::ExpectedSha256 {
+                                            *focused = AddField::Url;
+                                        }
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                        )),
+                )
+                .when(*verify_sha256, |el| {
+                    el.child(sidebar_section_header("EXPECTED SHA-256 HEX (OPTIONAL)", p))
+                        .child(text_input_box(
+                            "add-sha-input",
+                            expected_sha256,
+                            "64-character SHA-256 digest",
+                            *focused == AddField::ExpectedSha256,
+                            p,
+                            move |_, window, cx| {
+                                st_f_sha.update(cx, |st, cx| {
+                                    if let ActiveModal::AddUrl { focused, .. } = &mut st.modal {
+                                        *focused = AddField::ExpectedSha256;
+                                    }
+                                    cx.notify();
+                                });
+                                f_sha.focus(window, cx);
+                            },
+                            move |_, window, cx| {
+                                let clip = clipboard_text(cx);
+                                if !clip.is_empty() {
+                                    st_p_sha.update(cx, |st, cx| {
+                                        if let ActiveModal::AddUrl { expected_sha256, focused, .. } = &mut st.modal {
+                                            *expected_sha256 = clip;
+                                            *focused = AddField::ExpectedSha256;
+                                        }
+                                        cx.notify();
+                                    });
+                                }
+                                f_p_sha.focus(window, cx);
+                            },
+                            move |_, _, cx| {
+                                st_c_sha.update(cx, |st, cx| {
+                                    if let ActiveModal::AddUrl { expected_sha256, .. } = &mut st.modal {
+                                        expected_sha256.clear();
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                })
+                .when(error.is_some(), |el| {
+                    el.child(
+                        div()
+                            .text_size(px(p.px_scaled(11.5)))
+                            .text_color(p.danger)
+                            .child(error.clone().unwrap_or_default()),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(p.px_scaled(11.0)))
+                                .text_color(p.text_tertiary)
+                                .child("Tab: next field • Ctrl+V: paste • Enter: start download"),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(8.0))
+                                .child(button("add-cancel", s.cancel, false, p, move |_, _, cx| {
+                                    st_cancel.update(cx, |st, cx| {
+                                        st.modal = ActiveModal::None;
+                                        cx.notify();
+                                    });
+                                }))
+                                .child(button("add-confirm", s.add_download, true, p, move |_, _, cx| {
+                                    st_ok.update(cx, |st, cx| {
+                                        st.submit_active_modal();
+                                        cx.notify();
+                                    });
+                                })),
+                        ),
+                )
+                .into_any_element()
+        }
+        ActiveModal::HotSwap { name, new_url, error, .. } => {
+            let f_swap = focus.clone();
+            let st_paste = state.clone();
+            let f_paste = focus.clone();
+            let st_clear = state.clone();
+            let st_ok = state.clone();
+            let st_cancel = state.clone();
+
+            v_flex()
+                .absolute()
+                .top(px(96.0))
+                .left(px(260.0))
+                .right(px(260.0))
+                .p(px(18.0))
+                .gap(px(10.0))
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(p.border)
+                .bg(p.card_bg)
+                .child(
+                    div()
+                        .text_size(px(p.px_scaled(14.5)))
+                        .text_color(p.text)
+                        .child(format!("{}: {name}", s.hot_swap_url)),
+                )
+                .child(
+                    div()
+                        .text_size(px(p.px_scaled(12.0)))
+                        .text_color(p.text_secondary)
+                        .child("Paste the fresh signed URL below to resume from the exact byte stopped at."),
+                )
+                .child(text_input_box(
+                    "swap-url-input",
+                    new_url,
+                    "https://fresh-signed-cdn-url…",
+                    true,
+                    p,
+                    move |_, window, cx| {
+                        f_swap.focus(window, cx);
+                    },
+                    move |_, window, cx| {
+                        let clip = clipboard_text(cx);
+                        if !clip.is_empty() {
+                            st_paste.update(cx, |st, cx| {
+                                st.clear_active_input();
+                                st.push_text(&clip);
+                                cx.notify();
+                            });
+                        }
+                        f_paste.focus(window, cx);
+                    },
+                    move |_, _, cx| {
+                        st_clear.update(cx, |st, cx| {
+                            st.clear_active_input();
+                            cx.notify();
+                        });
+                    },
+                ))
+                .when(error.is_some(), |el| {
+                    el.child(
+                        div()
+                            .text_size(px(p.px_scaled(11.5)))
+                            .text_color(p.danger)
+                            .child(error.clone().unwrap_or_default()),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(button("swap-cancel", s.cancel, false, p, move |_, _, cx| {
+                            st_cancel.update(cx, |st, cx| {
+                                st.modal = ActiveModal::None;
+                                cx.notify();
+                            });
+                        }))
+                        .child(button("swap-confirm", s.hot_swap_url, true, p, move |_, _, cx| {
+                            st_ok.update(cx, |st, cx| {
+                                st.submit_active_modal();
+                                cx.notify();
+                            });
+                        })),
+                )
+                .into_any_element()
+        }
+    };
+
+    vec![scrim, card]
 }

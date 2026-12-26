@@ -202,6 +202,35 @@ impl Storage {
         Ok(())
     }
 
+    /// Persists updated per-download post-processing toggles.
+    pub async fn update_post_process(
+        &self,
+        id: &str,
+        opts: &PostProcessOptions,
+    ) -> Result<(), StorageError> {
+        sqlx::query(
+            "UPDATE downloads SET shrink_in_place = ?1, auto_extract = ?2, verify_sha256 = ?3, expected_sha256 = ?4, updated_at = ?5 WHERE id = ?6",
+        )
+        .bind(i64::from(opts.shrink_in_place))
+        .bind(i64::from(opts.auto_extract))
+        .bind(i64::from(opts.verify_sha256))
+        .bind(&opts.expected_sha256)
+        .bind(Utc::now().to_rfc3339())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Deletes a download row from SQLite (files on disk are left untouched).
+    pub async fn delete_download(&self, id: &str) -> Result<(), StorageError> {
+        sqlx::query("DELETE FROM downloads WHERE id = ?1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn upsert_host_rule(&self, rule: &HostRule) -> Result<(), StorageError> {
         let headers_json = serde_json::to_string(&rule.extra_headers)?;
         sqlx::query(
