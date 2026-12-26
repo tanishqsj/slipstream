@@ -354,6 +354,9 @@ pub struct LaunchArgs {
     pub downloads_dir: Option<PathBuf>,
     pub register_host: bool,
     pub unregister_host: bool,
+    pub register_torrents: bool,
+    pub unregister_torrents: bool,
+    pub torrent_path: Option<PathBuf>,
     pub uninstall: bool,
     pub native_host: bool,
 }
@@ -411,6 +414,8 @@ impl LaunchArgs {
                 "--settings" => out.open_settings = true,
                 "--register" => out.register_host = true,
                 "--unregister" => out.unregister_host = true,
+                "--register-torrents" => out.register_torrents = true,
+                "--unregister-torrents" => out.unregister_torrents = true,
                 "--uninstall" => out.uninstall = true,
                 "--native-host" => out.native_host = true,
                 other => {
@@ -422,6 +427,10 @@ impl LaunchArgs {
                         out.add_url = Some(v.to_string());
                     } else if other.starts_with("chrome-extension://") {
                         out.native_host = true;
+                    } else if other.to_ascii_lowercase().ends_with(".torrent") && !other.starts_with('-') {
+                        out.torrent_path = Some(PathBuf::from(other));
+                    } else if other.to_ascii_lowercase().starts_with("magnet:?") {
+                        out.add_url = Some(other.to_string());
                     }
                     // All other unknown flags are ignored quietly per rustyfiles docs/addons.md.
                 }

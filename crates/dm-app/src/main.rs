@@ -16,6 +16,7 @@
 mod engine;
 mod headless;
 mod state;
+mod stream;
 mod theme;
 mod tray;
 mod ui;
@@ -91,13 +92,14 @@ fn main() {
     // 1. Clean uninstall (mandatory rustyfiles add-on rule).
     if args.uninstall {
         dm_bridge::unregister_native_host(Some(&data_dir));
+        dm_win32::unregister_torrent_handlers();
         dm_win32::remove_autostart();
         // Best-effort shutdown of any headless daemon listening in data_dir/rpc.json.
         let _ = headless::try_shutdown_existing(&data_dir);
         return;
     }
 
-    // 2. Native messaging registration / unregistration helpers.
+    // 2. Native messaging & optional .torrent / magnet: registration helpers.
     if args.register_host {
         if let Ok(exe) = std::env::current_exe() {
             let _ = dm_bridge::register_native_host(&exe, &data_dir, &[]);
@@ -106,6 +108,17 @@ fn main() {
     }
     if args.unregister_host {
         dm_bridge::unregister_native_host(Some(&data_dir));
+        dm_win32::unregister_torrent_handlers();
+        return;
+    }
+    if args.register_torrents {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = dm_win32::register_torrent_handlers(&exe);
+        }
+        return;
+    }
+    if args.unregister_torrents {
+        dm_win32::unregister_torrent_handlers();
         return;
     }
 
@@ -135,10 +148,14 @@ fn main() {
     }
     let open_settings = args.open_settings;
     let initial_add_url = args.add_url.clone();
+    let initial_torrent = args.torrent_path.clone();
+    let initial_watch = args.watch.clone();
 
     let (snapshot_tx, snapshot_rx) = crossbeam_channel::bounded(4);
     let (bridge_tx, bridge_rx) = crossbeam_channel::bounded(64);
     let (look_tx, look_rx) = crossbeam_channel::bounded(8);
+    let (torrent_tx, torrent_rx) = crossbeam_channel::bounded(8);
+    let stream_info = std::sync::Arc::new(std::sync::Mutex::new(None));
 
     let _look_watcher = look_path
         .clone()
@@ -148,9 +165,15 @@ fn main() {
         data_dir.clone(),
         config_dir.clone(),
         initial_settings.clone(),
+        stream_info.clone(),
         snapshot_tx,
         bridge_tx,
+        torrent_tx,
     );
+
+    if let Some(torrent_path) = initial_torrent {
+        engine.send(crate::engine::EngineCommand::InspectTorrent(torrent_path));
+    }
 
     let _tray = tray::init_tray();
     let effective_mat = initial_settings
@@ -170,9 +193,11 @@ fn main() {
                     has_look_file,
                     initial_settings.clone(),
                     config_dir.clone(),
+                    stream_info.clone(),
                     snapshot_rx.clone(),
                     bridge_rx.clone(),
                     look_rx.clone(),
+                    torrent_rx.clone(),
                     engine.clone(),
                 );
                 if open_settings {
@@ -180,6 +205,9 @@ fn main() {
                 }
                 if let Some(url) = initial_add_url.clone() {
                     st.open_add_modal(url);
+                }
+                if let Some((gid, file_idx)) = initial_watch.clone() {
+                    st.watch_download(&gid, file_idx.max(1));
                 }
                 st
             });

@@ -189,6 +189,12 @@ pub struct DownloadItem {
     /// Fixed 60-sample speed sparkline for the Inspector drawer.
     pub speed_history: SpeedRingBuffer,
     pub is_torrent: bool,
+    #[serde(default)]
+    pub is_seeding: bool,
+    #[serde(default)]
+    pub uploaded_bytes: u64,
+    #[serde(default)]
+    pub seed_ratio: f32,
     /// Pre-formatted strings & off-thread disk check for zero-allocation UI frames.
     #[serde(default)]
     pub display: RowDisplayCache,
@@ -231,6 +237,9 @@ impl DownloadItem {
             segments: Vec::new(),
             speed_history: SpeedRingBuffer::new(),
             is_torrent: false,
+            is_seeding: false,
+            uploaded_bytes: 0,
+            seed_ratio: 0.0,
             display: RowDisplayCache::default(),
             created_at: now,
             updated_at: now,
@@ -256,17 +265,21 @@ impl DownloadItem {
         } else {
             crate::format_bytes(self.completed_bytes)
         };
-        self.display.speed_label = match self.status {
-            DownloadStatus::Paused => "Paused".to_string(),
-            DownloadStatus::Complete => {
-                if !self.display.file_exists {
-                    "Deleted".to_string()
-                } else {
-                    "Done".to_string()
+        self.display.speed_label = if self.is_seeding {
+            format!("Seed {:.2}×", self.seed_ratio)
+        } else {
+            match self.status {
+                DownloadStatus::Paused => "Paused".to_string(),
+                DownloadStatus::Complete => {
+                    if !self.display.file_exists {
+                        "Deleted".to_string()
+                    } else {
+                        "Done".to_string()
+                    }
                 }
+                DownloadStatus::LinkExpired => "Expired".to_string(),
+                _ => crate::format_speed(self.speed_bps),
             }
-            DownloadStatus::LinkExpired => "Expired".to_string(),
-            _ => crate::format_speed(self.speed_bps),
         };
         self.display.eta_label = if matches!(
             self.status,
@@ -460,6 +473,7 @@ pub struct AppSettings {
     pub sort_by_type_folders: bool,
     pub seed_ratio: String,
     pub seed_time_mins: u32,
+    pub register_torrents: bool,
 }
 
 impl Default for AppSettings {
@@ -498,6 +512,7 @@ impl Default for AppSettings {
             sort_by_type_folders: false,
             seed_ratio: "0.0".to_string(),
             seed_time_mins: 0,
+            register_torrents: false,
         }
     }
 }

@@ -56,6 +56,7 @@ pub fn render_modal(
         ActiveModal::CommandPalette { .. } => 1,
         ActiveModal::AddUrl { .. } => 2,
         ActiveModal::HotSwap { .. } => 3,
+        ActiveModal::TorrentPicker { .. } => 7,
         ActiveModal::Options { .. } => 4,
         ActiveModal::Shortcuts => 5,
         ActiveModal::About => 6,
@@ -73,6 +74,19 @@ pub fn render_modal(
         ActiveModal::HotSwap { id, name, error } => {
             render_hot_swap(id.clone(), name.clone(), error.clone(), p, s, state, inputs)
         }
+        ActiveModal::TorrentPicker {
+            name,
+            base64,
+            tree,
+            error,
+        } => crate::ui::torrent_tree::render_torrent_picker(
+            name.clone(),
+            base64.clone(),
+            tree.clone(),
+            error.clone(),
+            p,
+            state,
+        ),
         ActiveModal::Options { tab } => render_options(
             *tab,
             p,
@@ -255,7 +269,7 @@ fn render_add_url(
         .bg(p.card_bg)
         .shadow_md()
         .child(div().text_size(px(p.px_scaled(15.0))).text_color(p.text).child(s.add_download))
-        .child(section_label("DOWNLOAD URL (HTTP / HTTPS / MAGNET)", p))
+        .child(section_label("DOWNLOAD URL (HTTP / HTTPS / MAGNET / .TORRENT PATH)", p))
         .child(rf_input_row(
             "add-url",
             &inputs.add_url,
@@ -643,6 +657,30 @@ fn render_options(
                         cx.notify();
                     });
                 }))
+                .child(section_label("TORRENT SEEDING LIMITS (0 = STOP IMMEDIATELY)", p))
+                .child(h_flex().gap(px(6.0))
+                    .children(["0.0", "0.5", "1.0", "2.0"].into_iter().map(|r| {
+                        let s = state.clone();
+                        choice_chip(format!("opt-sr-{r}"), format!("{r}×"), cfg.seed_ratio == r, p, move |_, _, cx| {
+                            s.update(cx, |st, cx| {
+                                st.settings.seed_ratio = r.to_string();
+                                st.persist_settings();
+                                cx.notify();
+                            });
+                        })
+                    }))
+                    .child(div().w(px(12.0)))
+                    .children([(0u32, "0m"), (15, "15m"), (60, "60m"), (180, "180m")].into_iter().map(|(mins, label)| {
+                        let s = state.clone();
+                        choice_chip(format!("opt-st-{mins}"), label, cfg.seed_time_mins == mins, p, move |_, _, cx| {
+                            s.update(cx, |st, cx| {
+                                st.settings.seed_time_mins = mins;
+                                st.persist_settings();
+                                cx.notify();
+                            });
+                        })
+                    })),
+                )
                 .child(section_label("PROXY URL (HTTP / SOCKS5, OPTIONAL)", p))
                 .child(rf_input_row(
                     "opt-proxy",
@@ -782,8 +820,11 @@ fn render_options(
         OptionsTab::Integration => {
             let s_reg = state.clone();
             let s_unreg = state.clone();
+            let s_treg = state.clone();
+            let s_tunreg = state.clone();
             let s_cfg = state.clone();
             let cfg_path = std::path::PathBuf::from(config_dir_display);
+            let handlers_on = dm_win32::are_torrent_handlers_registered();
             v_flex()
                 .gap(px(10.0))
                 .child(section_label("RUSTYFILES LIVE LOOK", p))
@@ -792,7 +833,7 @@ fn render_options(
                 } else {
                     "Running standalone (Graphite fallback). Launch from rustyfiles to auto-sync look.json."
                 }))
-                .child(section_label("BROWSER NATIVE MESSAGING HOST (CHROME / EDGE / BRAVE)", p))
+                .child(section_label("BROWSER NATIVE MESSAGING HOST (CHROME / EDGE / BRAVE / FIREFOX)", p))
                 .child(h_flex().gap(px(8.0))
                     .child(button("opt-reg", "Register Host", Some(IconName::Globe), true, p, move |_, _, cx| {
                         s_reg.read(cx).engine.send(EngineCommand::RegisterBrowserHost);
@@ -802,6 +843,30 @@ fn render_options(
                     }))
                     .child(button("opt-open-cfg", "Open Config Folder", Some(IconName::FolderOpen), false, p, move |_, _, cx| {
                         s_cfg.read(cx).engine.send(EngineCommand::OpenFolder(cfg_path.clone()));
+                    })),
+                )
+                .child(section_label("OPT-IN .TORRENT & MAGNET: ASSOCIATIONS (HKCU)", p))
+                .child(div().text_size(px(11.5)).text_color(p.text_tertiary).child(if handlers_on {
+                    "Registered for current user. Skipped under RUSTYFILES_CONFIG_DIR and removed cleanly by --uninstall."
+                } else {
+                    "Not registered (off by default). Click Register to open .torrent files & magnet: links in Slipstream."
+                }))
+                .child(h_flex().gap(px(8.0))
+                    .child(button("opt-treg", "Register .torrent / magnet:", Some(IconName::Magnet), false, p, move |_, _, cx| {
+                        s_treg.update(cx, |st, cx| {
+                            st.settings.register_torrents = true;
+                            st.engine.send(EngineCommand::RegisterTorrentHandlers);
+                            st.persist_settings();
+                            cx.notify();
+                        });
+                    }))
+                    .child(button("opt-tunreg", "Unregister", Some(IconName::X), false, p, move |_, _, cx| {
+                        s_tunreg.update(cx, |st, cx| {
+                            st.settings.register_torrents = false;
+                            st.engine.send(EngineCommand::UnregisterTorrentHandlers);
+                            st.persist_settings();
+                            cx.notify();
+                        });
                     })),
                 )
                 .into_any_element()

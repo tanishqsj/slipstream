@@ -4,6 +4,7 @@
 
 pub mod menus;
 pub mod modals;
+pub mod torrent_tree;
 pub mod widgets;
 
 use std::time::{Duration, Instant};
@@ -134,10 +135,10 @@ impl SlipstreamWindow {
 
         let inputs = InputBundle {
             pal: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("Paste https:// or magnet:? URL, or type to search…")
+                InputState::new(window, cx).placeholder("Paste https://, magnet:?, or .torrent path — or type to search…")
             }),
             add_url: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("https://example.com/file.zip or magnet:?xt=urn:btih:…")
+                InputState::new(window, cx).placeholder("https://example.com/file.zip, magnet:?…, or C:\\path\\file.torrent")
             }),
             add_name: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("Leave empty to auto-detect from URL")
@@ -169,10 +170,13 @@ impl SlipstreamWindow {
                     });
                 }
                 InputEvent::PressEnter { .. } => {
-                    let trimmed = val.trim().to_string();
+                    let trimmed = val.trim().trim_matches('"').to_string();
                     let mut submitted = false;
                     this.state.update(cx, |st, cx| {
-                        if dm_core::is_supported_url(&trimmed) {
+                        if dm_core::is_torrent_file_path(&trimmed) {
+                            submitted = st.submit_add_url(trimmed, String::new(), String::new(), false, false);
+                            st.search_query.clear();
+                        } else if dm_core::is_supported_url(&trimmed) {
                             submitted = st.submit_add_url(
                                 trimmed,
                                 String::new(),
@@ -185,7 +189,7 @@ impl SlipstreamWindow {
                             }
                         } else if !trimmed.is_empty() {
                             st.modal = ActiveModal::CommandPalette {
-                                error: Some("Paste a full http://, https://, or magnet:? URL.".into()),
+                                error: Some("Paste a full http://, https://, magnet:? URL, or .torrent path.".into()),
                             };
                         }
                         cx.notify();
@@ -286,6 +290,24 @@ impl SlipstreamWindow {
                     while let Ok(next_look) = st.look_rx.try_recv() {
                         st.apply_look(next_look);
                         look_updated = true;
+                        changed = true;
+                    }
+                    while let Ok(preview) = st.torrent_rx.try_recv() {
+                        if let Some(err) = preview.error {
+                            st.modal = ActiveModal::AddUrl {
+                                shrink_in_place: st.settings.default_shrink_in_place,
+                                verify_sha256: st.settings.default_verify_sha256,
+                                error: Some(err),
+                            };
+                        } else {
+                            st.open_menu = None;
+                            st.modal = ActiveModal::TorrentPicker {
+                                name: preview.name,
+                                base64: preview.base64,
+                                tree: preview.tree,
+                                error: None,
+                            };
+                        }
                         changed = true;
                     }
                 });
@@ -763,6 +785,14 @@ impl Render for SlipstreamWindow {
 
                         let id_key = key_u64(&item.id);
                         let is_missing = is_done && !item.display.file_exists;
+                        let is_seeding = item.is_seeding;
+                        let is_streamable = item.gid.is_some()
+                            && dm_core::is_streamable_media(&item.name)
+                            && (item.status == DownloadStatus::Active || is_done || is_seeding);
+                        let st_watch = state_for_list.clone();
+                        let watch_gid = item.gid.clone();
+                        let st_stop_seed = state_for_list.clone();
+                        let seed_gid = item.gid.clone();
                         let bar_el = if is_searching {
                             searching_bar(id_key, fill, list_palette.divider, 5.5, anim_on)
                         } else if item.is_torrent {
@@ -836,6 +866,9 @@ impl Render for SlipstreamWindow {
                                                 .when(is_expired, |el| {
                                                     el.child(badge("Link Expired", list_palette.text, list_palette.danger.opacity(0.35)))
                                                 })
+                                                .when(is_seeding, |el| {
+                                                    el.child(badge("Seeding", list_palette.accent_text, list_palette.accent.opacity(0.85)))
+                                                })
                                                 .when(list_cfg.col_size, |el| el.child(metric_col(122.0, size_text, list_palette.text_secondary)))
                                                 .when(list_cfg.col_speed, |el| {
                                                     el.child(metric_col(
@@ -849,7 +882,35 @@ impl Render for SlipstreamWindow {
                                                     h_flex()
                                                         .flex_shrink_0()
                                                         .gap(px(2.0))
-                                                        .when(!is_done, |el| {
+                                                        .when(is_streamable, |el| {
+                                                            el.child(row_icon_btn(
+                                                                format!("r-watch-{}", item.id),
+                                                                IconName::Video,
+                                                                "Watch while downloading",
+                                                                list_palette.accent,
+                                                                hover,
+                                                                move |_, _, cx| {
+                                                                    if let Some(g) = &watch_gid {
+                                                                        st_watch.read(cx).watch_download(g, 1);
+                                                                    }
+                                                                },
+                                                            ))
+                                                        })
+                                                        .when(is_seeding, |el| {
+                                                            el.child(row_icon_btn(
+                                                                format!("r-stopseed-{}", item.id),
+                                                                IconName::Square,
+                                                                "Stop seeding",
+                                                                list_palette.warning,
+                                                                hover,
+                                                                move |_, _, cx| {
+                                                                    if let Some(g) = &seed_gid {
+                                                                        st_stop_seed.read(cx).engine.send(EngineCommand::StopSeeding { gid: g.clone() });
+                                                                    }
+                                                                },
+                                                            ))
+                                                        })
+                                                        .when(!is_done && !is_seeding, |el| {
                                                             el.child(row_icon_btn(
                                                                 format!("r-tog-{}", toggle_item.id),
                                                                 if is_paused { IconName::Play } else { IconName::Pause },
@@ -970,6 +1031,26 @@ impl Render for SlipstreamWindow {
                     .child(div().text_size(px(p.px_scaled(11.5))).text_color(p.text_secondary).child(format!("{} / {} • {} CN", format_bytes(item.completed_bytes), format_bytes(item.total_bytes), item.max_connections)))
                     .when(item.sha256_verified == Some(true), |el| {
                         el.child(h_flex().gap(px(5.0)).text_size(px(11.5)).text_color(p.success).child(Icon::new(IconName::ShieldCheck).size(px(14.0)).text_color(p.success)).child("SHA-256 Verified"))
+                    })
+                    .when(item.is_seeding, |el| {
+                        let sg = item.gid.clone().unwrap_or_default();
+                        el.child(
+                            h_flex().justify_between().gap(px(6.0))
+                                .child(div().text_size(px(11.5)).text_color(p.accent).child(format!("Seeding • {:.2}× ({})", item.seed_ratio, format_bytes(item.uploaded_bytes))))
+                                .child(button("btn-stop-seed", "Stop Seeding", Some(IconName::Square), false, &p, cx.listener(move |this, _, _, cx| {
+                                    if !sg.is_empty() {
+                                        this.state.read(cx).engine.send(EngineCommand::StopSeeding { gid: sg.clone() });
+                                    }
+                                }))),
+                        )
+                    })
+                    .when(item.gid.is_some() && dm_core::is_streamable_media(&item.name) && matches!(item.status, DownloadStatus::Active | DownloadStatus::Complete), |el| {
+                        let wg = item.gid.clone().unwrap_or_default();
+                        el.child(button("btn-watch", "Watch Stream", Some(IconName::Video), true, &p, cx.listener(move |this, _, _, cx| {
+                            if !wg.is_empty() {
+                                this.state.read(cx).watch_download(&wg, 1);
+                            }
+                        })))
                     })
                     .when(item.error_message.is_some(), |el| {
                         el.child(div().p(px(8.0)).rounded(px(6.0)).bg(p.danger.opacity(0.18)).text_size(px(p.px_scaled(11.5))).text_color(p.danger).child(item.error_message.clone().unwrap_or_default()))

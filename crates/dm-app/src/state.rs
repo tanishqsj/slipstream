@@ -2,17 +2,27 @@
 //! Contains only immutable snapshots pushed from background channels — zero disk/RPC I/O here.
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::Receiver;
 use dm_bridge::BridgeCommand;
 use dm_core::{
     AddDownloadRequest, AppSettings, DownloadItem, DownloadStatus, EngineSnapshot, FileCategory,
     HotSwapRequest, Locale, LookColors, LookConfig, QueueFilter, SpeedLimit, Strings,
-    WindowMaterial,
+    TorrentTree, WindowMaterial,
 };
 
 use crate::engine::{EngineCommand, EngineHandle};
 use crate::theme::ThemePalette;
+
+/// Parsed `.torrent` metadata returned off-thread to open the virtualized folder-tree picker.
+#[derive(Clone, Debug)]
+pub struct TorrentPreview {
+    pub name: String,
+    pub base64: String,
+    pub tree: TorrentTree,
+    pub error: Option<String>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuId {
@@ -40,6 +50,7 @@ pub enum ActiveModal {
     CommandPalette { error: Option<String> },
     AddUrl { shrink_in_place: bool, verify_sha256: bool, error: Option<String> },
     HotSwap { id: String, name: String, error: Option<String> },
+    TorrentPicker { name: String, base64: String, tree: TorrentTree, error: Option<String> },
     Options { tab: OptionsTab },
     Shortcuts,
     About,
@@ -61,9 +72,11 @@ pub struct AppState {
     pub open_menu: Option<MenuId>,
     pub modal: ActiveModal,
     pub engine: EngineHandle,
+    pub stream_info: Arc<Mutex<Option<(u16, String)>>>,
     pub snapshot_rx: Receiver<EngineSnapshot>,
     pub bridge_rx: Receiver<BridgeCommand>,
     pub look_rx: Receiver<LookConfig>,
+    pub torrent_rx: Receiver<TorrentPreview>,
 }
 
 impl AppState {
@@ -73,9 +86,11 @@ impl AppState {
         linked_to_rustyfiles: bool,
         settings: AppSettings,
         config_dir: PathBuf,
+        stream_info: Arc<Mutex<Option<(u16, String)>>>,
         snapshot_rx: Receiver<EngineSnapshot>,
         bridge_rx: Receiver<BridgeCommand>,
         look_rx: Receiver<LookConfig>,
+        torrent_rx: Receiver<TorrentPreview>,
         engine: EngineHandle,
     ) -> Self {
         let mut effective = look.clone();
@@ -102,9 +117,11 @@ impl AppState {
             open_menu: None,
             modal: ActiveModal::None,
             engine,
+            stream_info,
             snapshot_rx,
             bridge_rx,
             look_rx,
+            torrent_rx,
         }
     }
 
@@ -198,10 +215,16 @@ impl AppState {
         shrink_in_place: bool,
         verify_sha256: bool,
     ) -> bool {
-        let trimmed = url.trim().to_string();
+        let trimmed = url.trim().trim_matches('"').to_string();
+        if dm_core::is_torrent_file_path(&trimmed) {
+            self.engine
+                .send(EngineCommand::InspectTorrent(PathBuf::from(trimmed)));
+            self.modal = ActiveModal::None;
+            return true;
+        }
         if !dm_core::is_supported_url(&trimmed) {
             if let ActiveModal::AddUrl { error, .. } = &mut self.modal {
-                *error = Some("Enter a valid http://, https://, or magnet:? URL.".into());
+                *error = Some("Enter a valid http://, https://, magnet:? URL, or .torrent path.".into());
             }
             return false;
         }
@@ -285,6 +308,15 @@ impl AppState {
             id: id.to_string(),
             opts,
         });
+    }
+
+    pub fn watch_download(&self, gid: &str, file_idx: usize) {
+        if let Ok(guard) = self.stream_info.lock()
+            && let Some((port, token)) = guard.as_ref()
+        {
+            let url = crate::stream::build_stream_url(*port, token, gid, file_idx);
+            self.engine.send(EngineCommand::OpenUrl(url));
+        }
     }
 
     pub fn set_speed_limit_bps(&mut self, bytes_per_sec: u64) {

@@ -7,17 +7,21 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use dm_aria2::rpc::decorate_hd_status;
 use dm_aria2::{Aria2Client, Aria2Config, Aria2Supervisor, RpcDescriptor};
+use dm_core::is_streamable_media;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+
+use crate::stream::{StreamState, build_stream_url, handle_stream_request};
 
 #[derive(Clone)]
 struct ProxyState {
     client: Aria2Client,
     token: Arc<str>,
+    proxy_port: u16,
     shutdown_tx: tokio::sync::mpsc::Sender<()>,
 }
 
@@ -71,13 +75,23 @@ pub fn run_headless(data_dir: PathBuf, downloads_dir: PathBuf) -> Result<(), Str
             .map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &rpc_path).map_err(|e| e.to_string())?;
 
+        let stream_state = StreamState {
+            client: client.clone(),
+            token: Arc::from(secret.clone()),
+        };
         let router = Router::new()
             .route("/jsonrpc", post(handle_jsonrpc))
             .with_state(ProxyState {
                 client,
                 token: Arc::from(secret),
+                proxy_port,
                 shutdown_tx,
-            });
+            })
+            .merge(
+                Router::new()
+                    .route("/stream/{gid}/{file_idx}", get(handle_stream_request))
+                    .with_state(stream_state),
+            );
 
         tokio::select! {
             res = axum::serve(listener, router) => {
@@ -133,10 +147,15 @@ async fn handle_jsonrpc(
 
     match state.client.call(method, inner_params).await {
         Ok(res) => {
+            let decorate = |val: Value| -> Value {
+                let mut d = decorate_hd_status(val);
+                inject_stream_url(&mut d, state.proxy_port, &state.token);
+                d
+            };
             let decorated = match method {
-                "aria2.tellStatus" => decorate_hd_status(res),
+                "aria2.tellStatus" => decorate(res),
                 "aria2.tellActive" | "aria2.tellWaiting" | "aria2.tellStopped" => match res {
-                    Value::Array(arr) => Value::Array(arr.into_iter().map(decorate_hd_status).collect()),
+                    Value::Array(arr) => Value::Array(arr.into_iter().map(decorate).collect()),
                     other => other,
                 },
                 _ => res,
@@ -150,5 +169,25 @@ async fn handle_jsonrpc(
             StatusCode::OK,
             Json(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": e.to_string() } })),
         ),
+    }
+}
+
+fn inject_stream_url(status: &mut Value, port: u16, token: &str) {
+    let gid = status
+        .get("gid")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let file_path = status
+        .pointer("/files/0/path")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if gid.is_empty() || file_path.is_empty() || !is_streamable_media(&file_path) {
+        return;
+    }
+    let url = build_stream_url(port, token, &gid, 1);
+    if let Some(obj) = status.as_object_mut() {
+        obj.insert("hd".into(), json!({ "streamUrl": url }));
     }
 }

@@ -7,6 +7,7 @@ pub mod look;
 pub mod models;
 pub mod motion;
 pub mod ring_buffer;
+pub mod torrent_tree;
 
 pub use bitfield::{HEATMAP_BUCKETS, SegmentRange, bitfield_to_hd_map, decode_bitfield, hex_to_buckets};
 pub use i18n::{Locale, Strings};
@@ -21,6 +22,17 @@ pub use models::{
 };
 pub use motion::{MotionPreset, RectSpring, Spring};
 pub use ring_buffer::{SPARKLINE_SAMPLES, SpeedRingBuffer};
+pub use torrent_tree::{
+    TorrentMark, TorrentMetadata, TorrentNode, TorrentTree, base64_encode, hd_stream_path,
+    is_streamable_media, media_content_type, parse_byte_range, parse_torrent_metadata,
+};
+
+/// Returns true when `raw` points to a local `.torrent` file path.
+pub fn is_torrent_file_path(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_matches('"');
+    let lower = trimmed.to_ascii_lowercase();
+    lower.ends_with(".torrent") && !lower.starts_with("http://") && !lower.starts_with("https://")
+}
 
 /// Validates URLs accepted by Slipstream (`http://`, `https://`, `magnet:?`).
 pub fn is_supported_url(raw: &str) -> bool {

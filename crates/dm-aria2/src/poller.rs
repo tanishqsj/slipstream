@@ -317,10 +317,21 @@ pub fn apply_status_json(item: &mut DownloadItem, v: &Value) {
 
     item.total_bytes = parse_u64(v, "totalLength");
     item.completed_bytes = parse_u64(v, "completedLength");
+    item.uploaded_bytes = parse_u64(v, "uploadLength");
+    item.seed_ratio = if item.total_bytes > 0 {
+        item.uploaded_bytes as f32 / item.total_bytes as f32
+    } else {
+        0.0
+    };
     item.speed_bps = parse_u64(v, "downloadSpeed");
     item.upload_bps = parse_u64(v, "uploadSpeed");
     item.connections = parse_u64(v, "connections") as u32;
     item.is_torrent = v.get("bittorrent").is_some();
+    let seeder_flag = v
+        .get("seeder")
+        .and_then(|s| s.as_bool().or_else(|| s.as_str().map(|t| t == "true")))
+        .unwrap_or(false);
+    item.is_seeding = status_str == "active" && seeder_flag;
 
     if !err_msg.is_empty() {
         item.error_message = Some(err_msg.to_string());

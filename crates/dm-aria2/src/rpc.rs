@@ -255,13 +255,45 @@ impl Aria2Client {
     }
 
     pub async fn add_torrent(&self, torrent_base64: &str, dir: &Path) -> Result<String, RpcError> {
+        self.add_torrent_with_files(torrent_base64, dir, None, false).await
+    }
+
+    pub async fn add_torrent_with_files(
+        &self,
+        torrent_base64: &str,
+        dir: &Path,
+        select_file: Option<&str>,
+        prioritize_head: bool,
+    ) -> Result<String, RpcError> {
+        let mut opts = Map::new();
+        opts.insert("dir".into(), json!(dir.display().to_string()));
+        if let Some(sel) = select_file.filter(|s| !s.trim().is_empty()) {
+            opts.insert("select-file".into(), json!(sel.trim()));
+        }
+        if prioritize_head {
+            opts.insert("bt-prioritize-piece".into(), json!("head"));
+        }
         let res = self
             .call(
                 "aria2.addTorrent",
-                vec![json!(torrent_base64), json!([]), json!({ "dir": dir.display().to_string() })],
+                vec![json!(torrent_base64), json!([]), Value::Object(opts)],
             )
             .await?;
         Ok(res.as_str().unwrap_or_default().to_string())
+    }
+
+    pub async fn change_option(&self, gid: &str, opts: Map<String, Value>) -> Result<Value, RpcError> {
+        self.call("aria2.changeOption", vec![json!(gid), Value::Object(opts)])
+            .await
+    }
+
+    /// Stops active seeding cleanly by clearing ratio/time targets (and pausing if still active).
+    pub async fn stop_seeding(&self, gid: &str) -> Result<Value, RpcError> {
+        let mut opts = Map::new();
+        opts.insert("seed-time".into(), json!("0"));
+        opts.insert("seed-ratio".into(), json!("0.0"));
+        let _ = self.change_option(gid, opts).await;
+        self.force_pause(gid).await
     }
 
     pub async fn add_metalink(&self, metalink_base64: &str, dir: &Path) -> Result<String, RpcError> {
@@ -354,7 +386,7 @@ impl Aria2Client {
 }
 
 /// Decorates an aria2 status JSON object with `rustyfiles` HyperDownload fields:
-/// `hdKind`, `hdSegments`, `hdMap`, and `hdEta` (see `rustyfiles/crates/rf-app/src/downloads_view.rs`).
+/// `hdKind`, `hdSegments`, `hdMap`, `hdEta`, and optional `hd.streamUrl` (see `rustyfiles/crates/rf-app/src/downloads_view.rs`).
 pub fn decorate_hd_status(mut status: Value) -> Value {
     let parse_u64 = |v: &Value, k: &str| {
         v.get(k)

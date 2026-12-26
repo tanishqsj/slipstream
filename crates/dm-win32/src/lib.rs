@@ -9,6 +9,7 @@ pub mod backdrop;
 pub mod drives;
 pub mod job;
 pub mod look_watch;
+pub mod protocol;
 pub mod sleep_lock;
 pub mod taskbar;
 pub mod toast;
@@ -19,6 +20,9 @@ pub use backdrop::{ActiveMaterial, BackdropController, clear_lens, set_lens};
 pub use drives::{free_space_bytes, list_drives};
 pub use job::JobObject;
 pub use look_watch::LookWatcher;
+pub use protocol::{
+    are_torrent_handlers_registered, register_torrent_handlers, unregister_torrent_handlers,
+};
 pub use sleep_lock::SleepLock;
 pub use taskbar::{TaskbarState, set_taskbar_progress};
 pub use toast::show_toast;

@@ -1,9 +1,10 @@
 const HOST_NAME = "com.tanishqsj.slipstream";
+const api = globalThis.browser ?? globalThis.chrome;
 
 async function getConfig() {
   const defaults = { enabled: true, port: 0, token: "" };
   try {
-    const stored = await chrome.storage.local.get(defaults);
+    const stored = await api.storage.local.get(defaults);
     return stored;
   } catch {
     return defaults;
@@ -12,7 +13,7 @@ async function getConfig() {
 
 async function collectCookieHeader(url) {
   try {
-    const cookies = await chrome.cookies.getAll({ url });
+    const cookies = await api.cookies.getAll({ url });
     return cookies.map((c) => `${c.name}=${c.value}`).join("; ");
   } catch {
     return "";
@@ -36,14 +37,14 @@ async function forwardDownload(payload, cfg) {
     }
   }
   try {
-    await chrome.runtime.sendNativeMessage(HOST_NAME, payload);
+    await api.runtime.sendNativeMessage(HOST_NAME, payload);
     return true;
   } catch {
     return false;
   }
 }
 
-chrome.downloads.onCreated.addListener(async (item) => {
+api.downloads.onCreated.addListener(async (item) => {
   const cfg = await getConfig();
   if (!cfg.enabled) return;
   const url = item.finalUrl || item.url;
@@ -62,8 +63,8 @@ chrome.downloads.onCreated.addListener(async (item) => {
   const sent = await forwardDownload(payload, cfg);
   if (sent) {
     try {
-      await chrome.downloads.cancel(item.id);
-      await chrome.downloads.erase({ id: item.id });
+      await api.downloads.cancel(item.id);
+      await api.downloads.erase({ id: item.id });
     } catch {
       // Browser may have already completed or removed tiny responses.
     }

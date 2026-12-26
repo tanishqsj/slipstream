@@ -2,7 +2,7 @@
 //! telemetry poller, `dm-bridge` HTTP server, and `dm-postprocess` workers to GPUI.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossbeam_channel::Sender;
@@ -10,20 +10,31 @@ use dm_aria2::{Aria2Client, Aria2Config, Aria2Supervisor, EngineEvent, PollerCom
 use dm_bridge::{BridgeCommand, start_bridge};
 use dm_core::{
     AddDownloadRequest, AppSettings, DownloadItem, DownloadStatus, EngineHealth, EngineSnapshot,
-    HotSwapRequest, PostProcessOptions, SpeedLimit, classify_category, extract_filename,
-    is_supported_url,
+    HotSwapRequest, PostProcessOptions, SpeedLimit, TorrentTree, base64_encode,
+    classify_category, extract_filename, is_supported_url, parse_torrent_metadata,
 };
 use dm_storage::Storage;
 use dm_win32::toast::{DEFAULT_APP_ID, show_toast};
 use serde_json::json;
 use tokio::sync::mpsc;
 
+use crate::state::TorrentPreview;
+
 /// Commands emitted from GPUI actions to the background runtime (never blocking the UI thread).
 #[derive(Clone, Debug)]
 pub enum EngineCommand {
     AddDownload(AddDownloadRequest),
+    InspectTorrent(PathBuf),
+    AddTorrent {
+        base64: String,
+        name: String,
+        dir: PathBuf,
+        select_file: Option<String>,
+        prioritize_head: bool,
+    },
     Pause { id: String, gid: Option<String> },
     Resume { id: String, gid: Option<String> },
+    StopSeeding { gid: String },
     PauseAll,
     ResumeAll,
     Remove { id: String, gid: Option<String> },
@@ -37,8 +48,11 @@ pub enum EngineCommand {
     ApplySettings(AppSettings),
     RegisterBrowserHost,
     UnregisterBrowserHost,
+    RegisterTorrentHandlers,
+    UnregisterTorrentHandlers,
     OpenFolder(PathBuf),
     OpenFile(PathBuf),
+    OpenUrl(String),
     Shutdown,
 }
 
@@ -71,12 +85,15 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         data_dir: PathBuf,
         config_dir: PathBuf,
         initial_settings: AppSettings,
+        stream_info: Arc<Mutex<Option<(u16, String)>>>,
         snapshot_tx: Sender<EngineSnapshot>,
         bridge_tx: Sender<BridgeCommand>,
+        torrent_tx: Sender<TorrentPreview>,
     ) -> Self {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<EngineCommand>(128);
 
@@ -160,6 +177,15 @@ impl EngineHandle {
                         bytes_per_sec: initial_settings.speed_limit_bps,
                     };
                     if let Some(c) = &client {
+                        let stream_token = dm_aria2::supervisor::generate_rpc_secret();
+                        if let Ok(port) =
+                            crate::stream::start_stream_server(c.clone(), stream_token.clone()).await
+                        {
+                            if let Ok(mut guard) = stream_info.lock() {
+                                *guard = Some((port, stream_token));
+                            }
+                            log::info!("stream proxy listening on http://127.0.0.1:{port}");
+                        }
                         let _ = c
                             .apply_global_options(
                                 initial_settings.max_concurrent_downloads,
@@ -308,6 +334,84 @@ impl EngineHandle {
                                 }
                                 if let Some(s) = &storage {
                                     let _ = s.upsert_download(&item).await;
+                                }
+                            }
+                            EngineCommand::InspectTorrent(path) => {
+                                let tx = torrent_tx.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let preview = match std::fs::read(&path)
+                                        .map_err(|e| format!("cannot read {}: {e}", path.display()))
+                                        .and_then(|bytes| {
+                                            let meta = parse_torrent_metadata(&bytes)?;
+                                            let count = meta.files.len();
+                                            let suggested: Vec<usize> = (0..count).collect();
+                                            let tree = TorrentTree::new(&meta.files, &suggested);
+                                            Ok((meta.name, base64_encode(&bytes), tree))
+                                        }) {
+                                        Ok((name, base64, tree)) => TorrentPreview {
+                                            name,
+                                            base64,
+                                            tree,
+                                            error: None,
+                                        },
+                                        Err(e) => TorrentPreview {
+                                            name: path
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| "torrent".into()),
+                                            base64: String::new(),
+                                            tree: TorrentTree::new(&[], &[]),
+                                            error: Some(e),
+                                        },
+                                    };
+                                    let _ = tx.try_send(preview);
+                                });
+                            }
+                            EngineCommand::AddTorrent {
+                                base64,
+                                name,
+                                dir,
+                                select_file,
+                                prioritize_head,
+                            } => {
+                                if let Some(c) = &client {
+                                    match c
+                                        .add_torrent_with_files(
+                                            &base64,
+                                            &dir,
+                                            select_file.as_deref(),
+                                            prioritize_head,
+                                        )
+                                        .await
+                                    {
+                                        Ok(gid) => {
+                                            let mut item = DownloadItem::new_queued(
+                                                uuid::Uuid::new_v4().to_string(),
+                                                format!("torrent:{name}"),
+                                                dir,
+                                                name,
+                                                dm_core::FileCategory::Other,
+                                                current_max_conn,
+                                            );
+                                            item.gid = Some(gid);
+                                            item.is_torrent = true;
+                                            item.status = DownloadStatus::Active;
+                                            if let Some(p) = &poller {
+                                                p.send_cmd(PollerCommand::Upsert(item.clone()));
+                                            }
+                                            if let Some(s) = &storage {
+                                                let _ = s.upsert_download(&item).await;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            log::error!("addTorrent failed: {e}");
+                                        }
+                                    }
+                                }
+                            }
+                            EngineCommand::StopSeeding { gid } => {
+                                if let Some(c) = &client {
+                                    let _ = c.stop_seeding(&gid).await;
                                 }
                             }
                             EngineCommand::Pause { gid: Some(gid), .. } => {
@@ -481,11 +585,22 @@ impl EngineHandle {
                             EngineCommand::UnregisterBrowserHost => {
                                 dm_bridge::unregister_native_host(Some(&data_dir));
                             }
+                            EngineCommand::RegisterTorrentHandlers => {
+                                if let Ok(exe) = std::env::current_exe() {
+                                    let _ = dm_win32::register_torrent_handlers(&exe);
+                                }
+                            }
+                            EngineCommand::UnregisterTorrentHandlers => {
+                                dm_win32::unregister_torrent_handlers();
+                            }
                             EngineCommand::OpenFolder(path) => {
                                 open_in_explorer(path);
                             }
                             EngineCommand::OpenFile(path) => {
                                 open_default_app(path);
+                            }
+                            EngineCommand::OpenUrl(url) => {
+                                open_url_external(url);
                             }
                             EngineCommand::Shutdown => {
                                 if let Some(p) = &poller {
@@ -527,6 +642,22 @@ fn open_default_app(path: PathBuf) {
             }
             #[cfg(not(windows))]
             let _ = path;
+        })
+        .ok();
+}
+
+fn open_url_external(url: String) {
+    std::thread::Builder::new()
+        .name("dm-open-url".into())
+        .spawn(move || {
+            #[cfg(windows)]
+            {
+                if url.starts_with("http://127.0.0.1:") {
+                    let _ = std::process::Command::new("explorer.exe").arg(&url).spawn();
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = url;
         })
         .ok();
 }
