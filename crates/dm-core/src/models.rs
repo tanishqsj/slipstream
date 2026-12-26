@@ -621,6 +621,22 @@ impl EngineSnapshot {
         }
         (all, active, paused, done, failed)
     }
+
+    /// Returns `(archives, media, software)` item counts for sidebar category badges.
+    pub fn category_counts(&self) -> (usize, usize, usize) {
+        let mut archives = 0;
+        let mut media = 0;
+        let mut software = 0;
+        for item in &self.items {
+            match item.category {
+                FileCategory::Archives => archives += 1,
+                FileCategory::Media => media += 1,
+                FileCategory::Software => software += 1,
+                FileCategory::Other => {}
+            }
+        }
+        (archives, media, software)
+    }
 }
 
 /// Request accepted by both the UI modal and `dm-bridge` HTTP/native-messaging API.
@@ -716,6 +732,8 @@ pub struct AppSettings {
     pub bt_dht_listen_port: String,
     pub bt_extra_trackers: String,
     pub bt_exclude_trackers: String,
+    // Layout persistence
+    pub inspector_width_px: u32,
 }
 
 impl Default for AppSettings {
@@ -770,6 +788,7 @@ impl Default for AppSettings {
             bt_dht_listen_port: "6881-6999".to_string(),
             bt_extra_trackers: String::new(),
             bt_exclude_trackers: String::new(),
+            inspector_width_px: 310,
         }
     }
 }

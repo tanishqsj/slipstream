@@ -223,12 +223,14 @@ fn tasks_menu(p: &ThemePalette, state: Entity<AppState>, inputs: InputBundle) ->
         .child(menu_item("m-purge", "Purge stopped results", Some(IconName::CircleAlert), None, None, p, move |_, _, cx| {
             s_purge.update(cx, |st, cx| {
                 st.engine.send(EngineCommand::PurgeStopped);
+                st.set_status_toast("Stopped aria2 results purged");
                 cx.notify();
             });
         }))
         .child(menu_item("m-save-sess", "Save aria2 session now", Some(IconName::Check), None, None, p, move |_, _, cx| {
             s_save.update(cx, |st, cx| {
                 st.engine.send(EngineCommand::SaveSession);
+                st.set_status_toast("aria2 session saved");
                 cx.notify();
             });
         }))
@@ -465,16 +467,166 @@ fn options_menu(p: &ThemePalette, state: Entity<AppState>, inputs: InputBundle) 
         .child(menu_item("o-reg", "Register browser host", Some(IconName::Globe), None, None, p, move |_, _, cx| {
             s_reg.update(cx, |st, cx| {
                 st.engine.send(EngineCommand::RegisterBrowserHost);
+                st.set_status_toast("Browser native host registered");
                 cx.notify();
             });
         }))
         .child(menu_item("o-unreg", "Unregister browser host", Some(IconName::X), None, None, p, move |_, _, cx| {
             s_unreg.update(cx, |st, cx| {
                 st.engine.send(EngineCommand::UnregisterBrowserHost);
+                st.set_status_toast("Browser native host removed");
                 cx.notify();
             });
         }))
         .into_any_element()
+}
+
+/// Right-click context menu overlay for a download list row.
+#[allow(clippy::too_many_arguments)]
+pub fn render_row_context_menu(
+    row_menu: Option<(String, f32, f32)>,
+    p: &ThemePalette,
+    state: Entity<AppState>,
+    item: Option<dm_core::DownloadItem>,
+) -> Vec<AnyElement> {
+    let Some((id, x, y)) = row_menu else {
+        return Vec::new();
+    };
+    let Some(item) = item else {
+        return Vec::new();
+    };
+    let st_dismiss = state.clone();
+    let dismiss = div()
+        .id("row-menu-dismiss")
+        .absolute()
+        .inset_0()
+        .on_click(move |_, _, cx| {
+            st_dismiss.update(cx, |st, cx| {
+                st.row_menu = None;
+                cx.notify();
+            });
+        })
+        .into_any_element();
+
+    let is_paused = item.status == dm_core::DownloadStatus::Paused;
+    let is_done = item.status == dm_core::DownloadStatus::Complete;
+    let is_streamable = item.gid.is_some() && dm_core::is_streamable_media(&item.name);
+    let open_path = item.dest_path();
+    let copy_url = item.url.clone();
+    let rm_gid = item.gid.clone();
+    let tog_gid = item.gid.clone();
+    let watch_gid = item.gid.clone();
+    let swap_name = item.name.clone();
+    let id_tog = id.clone();
+    let id_swap = id.clone();
+    let id_rm = id;
+
+    let s_open = state.clone();
+    let s_dir = state.clone();
+    let s_tog = state.clone();
+    let s_watch = state.clone();
+    let s_swap = state.clone();
+    let s_copy = state.clone();
+    let s_rm = state;
+    let mut list = v_flex().w_full();
+    if is_done {
+        let p_open = open_path.clone();
+        list = list.child(menu_item("rc-open", "Open file", Some(IconName::ExternalLink), None, None, p, move |_, _, cx| {
+            s_open.update(cx, |st, cx| {
+                st.engine.send(EngineCommand::OpenFile(p_open.clone()));
+                st.row_menu = None;
+                cx.notify();
+            });
+        }));
+    }
+    list = list.child(menu_item("rc-dir", "Open folder", Some(IconName::FolderOpen), None, None, p, move |_, _, cx| {
+        s_dir.update(cx, |st, cx| {
+            st.engine.send(EngineCommand::OpenFolder(open_path.clone()));
+            st.row_menu = None;
+            cx.notify();
+        });
+    }));
+    if !is_done {
+        list = list.child(menu_item(
+            "rc-tog",
+            if is_paused { "Resume download" } else { "Pause download" },
+            Some(if is_paused { IconName::Play } else { IconName::Pause }),
+            None,
+            None,
+            p,
+            move |_, _, cx| {
+                s_tog.update(cx, |st, cx| {
+                    if is_paused {
+                        st.engine.send(EngineCommand::Resume { id: id_tog.clone(), gid: tog_gid.clone() });
+                    } else {
+                        st.engine.send(EngineCommand::Pause { id: id_tog.clone(), gid: tog_gid.clone() });
+                    }
+                    st.row_menu = None;
+                    cx.notify();
+                });
+            },
+        ));
+    }
+    if is_streamable {
+        list = list.child(menu_item("rc-watch", "Watch stream", Some(IconName::Video), None, None, p, move |_, _, cx| {
+            s_watch.update(cx, |st, cx| {
+                if let Some(g) = &watch_gid {
+                    st.watch_download(g, 1);
+                }
+                st.row_menu = None;
+                cx.notify();
+            });
+        }));
+    }
+    list = list
+        .child(menu_divider(p))
+        .child(menu_item("rc-swap", "Hot-Swap expired URL…", Some(IconName::RotateCw), None, None, p, move |_, _, cx| {
+            s_swap.update(cx, |st, cx| {
+                st.row_menu = None;
+                st.open_hot_swap(id_swap.clone(), swap_name.clone());
+                cx.notify();
+            });
+        }))
+        .child(menu_item("rc-copy", "Copy source URL", Some(IconName::Copy), None, None, p, move |_, _, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_url.clone()));
+            s_copy.update(cx, |st, cx| {
+                st.row_menu = None;
+                st.set_status_toast("Source URL copied");
+                cx.notify();
+            });
+        }))
+        .child(menu_divider(p))
+        .child(menu_item("rc-rm", "Remove from list", Some(IconName::Trash), Some("Del"), None, p, move |_, _, cx| {
+            s_rm.update(cx, |st, cx| {
+                st.engine.send(EngineCommand::Remove { id: id_rm.clone(), gid: rm_gid.clone() });
+                if st.selected_id.as_deref() == Some(id_rm.as_str()) {
+                    st.selected_id = None;
+                }
+                st.row_menu = None;
+                st.set_status_toast("Download removed");
+                cx.notify();
+            });
+        }));
+
+    let card = v_flex()
+        .id("row-menu-card")
+        .absolute()
+        .left(px(x.max(8.0)))
+        .top(px(y.max(40.0)))
+        .w(px(218.0))
+        .p(px(5.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(p.border)
+        .bg(p.card_bg)
+        .shadow_md()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(list)
+        .into_any_element();
+
+    vec![dismiss, card]
 }
 
 fn help_menu(p: &ThemePalette, state: Entity<AppState>) -> AnyElement {

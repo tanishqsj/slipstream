@@ -40,3 +40,6 @@ tray-icon.workspace = true
 anyhow.workspace = true
 log.workspace = true
 env_logger.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"

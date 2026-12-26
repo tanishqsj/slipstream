@@ -5,7 +5,7 @@
 use dm_core::{TorrentCategory, TorrentSearchResult, TorrentSort, format_bytes};
 use gpui::{
     AnyElement, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px, uniform_list,
+    SharedString, StatefulInteractiveElement, Styled, div, px, relative, uniform_list,
 };
 use rf_ui::{Icon, IconName};
 
@@ -93,7 +93,7 @@ pub fn render_torrent_search(
             .items_center()
             .justify_center()
             .gap(px(8.0))
-            .child(Icon::new(IconName::LoaderCircle).size(px(22.0)).text_color(p.accent))
+            .child(Icon::pulsing(IconName::LoaderCircle, px(22.0), p.accent))
             .child(
                 div()
                     .text_size(px(p.px_scaled(12.5)))
@@ -233,11 +233,10 @@ pub fn render_torrent_search(
 
     v_flex()
         .id("ts-card")
-        .absolute()
-        .top(px(54.0))
-        .bottom(px(54.0))
-        .left(px(120.0))
-        .right(px(120.0))
+        .w(px(940.0))
+        .max_w(relative(0.95))
+        .h(px(620.0))
+        .max_h(relative(0.90))
         .p(px(16.0))
         .gap(px(10.0))
         .rounded(px(12.0))

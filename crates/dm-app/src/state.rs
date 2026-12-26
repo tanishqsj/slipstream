@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
 use dm_bridge::BridgeCommand;
@@ -143,6 +144,8 @@ pub struct AppState {
     pub inspector_tab: InspectorTab,
     pub detail: Option<InspectorDetail>,
     pub open_menu: Option<MenuId>,
+    pub row_menu: Option<(String, f32, f32)>,
+    pub status_toast: Option<(String, Instant)>,
     pub modal: ActiveModal,
     pub window_hwnd: isize,
     pub tor_category: TorrentCategory,
@@ -206,6 +209,8 @@ impl AppState {
             inspector_tab: InspectorTab::Overview,
             detail: None,
             open_menu: None,
+            row_menu: None,
+            status_toast: None,
             modal: ActiveModal::None,
             window_hwnd: 0,
             tor_category: TorrentCategory::All,
@@ -409,6 +414,20 @@ impl AppState {
             None
         };
         self.engine.send(EngineCommand::SetInspectGid(gid));
+    }
+
+    pub fn set_status_toast(&mut self, msg: impl Into<String>) {
+        self.status_toast = Some((msg.into(), Instant::now() + Duration::from_millis(3200)));
+    }
+
+    pub fn active_status_toast(&mut self) -> Option<String> {
+        if let Some((msg, until)) = &self.status_toast {
+            if Instant::now() < *until {
+                return Some(msg.clone());
+            }
+            self.status_toast = None;
+        }
+        None
     }
 
     pub fn set_torrent_sort(&mut self, sort: TorrentSort) {

@@ -20,8 +20,9 @@ use dm_win32::{ActiveMaterial, BackdropController, TaskbarState, set_taskbar_pro
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px, rgb, uniform_list,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, div, px, rgb, uniform_list,
 };
 use rf_ui::input::{InputEvent, InputState};
 use rf_ui::title_bar::{Labels as TitleLabels, Surface as TitleSurface, TitleBar};
@@ -33,7 +34,7 @@ use crate::theme::ThemePalette;
 use crate::ui::inspector_tabs::{
     render_files_tab, render_inspector_tab_strip, render_peers_tab, render_trackers_tab,
 };
-use crate::ui::menus::{render_menu_bar, render_menu_dropdown};
+use crate::ui::menus::{render_menu_bar, render_menu_dropdown, render_row_context_menu};
 use crate::ui::modals::{TorrentSearchSnapshot, render_modal};
 use crate::ui::widgets::{
     badge, button, chunk_heatmap, glass_lens_probe, h_flex, key_chip, metric_col,
@@ -137,6 +138,9 @@ pub struct SlipstreamWindow {
     active_material: ActiveMaterial,
     applied_look_key: String,
     inspector_spring: Spring,
+    resizing_inspector: bool,
+    drag_start_x: f32,
+    drag_start_w: f32,
     last_frame: Instant,
     fps_ema: f32,
     focus: FocusHandle,
@@ -385,6 +389,10 @@ impl SlipstreamWindow {
                         }
                         changed = true;
                     }
+                    if st.status_toast.as_ref().is_some_and(|(_, until)| Instant::now() >= *until) {
+                        st.status_toast = None;
+                        changed = true;
+                    }
                 });
 
                 if changed
@@ -411,7 +419,8 @@ impl SlipstreamWindow {
         });
 
         let init_motion = state.read(cx).settings.motion_preset;
-        let init_insp_w = if state.read(cx).inspector_open { 300.0 } else { 0.0 };
+        let init_insp_pref = state.read(cx).settings.inspector_width_px.clamp(260, 440) as f32;
+        let init_insp_w = if state.read(cx).inspector_open { init_insp_pref } else { 0.0 };
         Self {
             state,
             inputs,
@@ -420,6 +429,9 @@ impl SlipstreamWindow {
             active_material,
             applied_look_key,
             inspector_spring: Spring::at(init_insp_w, init_motion),
+            resizing_inspector: false,
+            drag_start_x: 0.0,
+            drag_start_w: init_insp_pref,
             last_frame: Instant::now(),
             fps_ema: 60.0,
             focus,
@@ -436,6 +448,7 @@ impl SlipstreamWindow {
         if key == "escape" {
             self.state.update(cx, |st, cx| {
                 st.open_menu = None;
+                st.row_menu = None;
                 st.modal = ActiveModal::None;
                 cx.notify();
             });
@@ -554,6 +567,7 @@ impl Render for SlipstreamWindow {
         let cfg = st.settings.clone();
         let snapshot = st.snapshot.clone();
         let (all_n, active_n, paused_n, done_n, failed_n) = snapshot.counts();
+        let (arc_n, med_n, sof_n) = snapshot.category_counts();
         let inspector_open = st.inspector_open;
         let inspector_tab = st.inspector_tab;
         let detail_snap = st.detail.clone();
@@ -561,9 +575,17 @@ impl Render for SlipstreamWindow {
         let category_filter = st.category_filter;
         let linked = st.linked_to_rustyfiles;
         let open_menu = st.open_menu;
+        let row_menu = st.row_menu.clone();
+        let status_toast = st
+            .status_toast
+            .as_ref()
+            .and_then(|(msg, until)| (Instant::now() < *until).then(|| msg.clone()));
         let modal = st.modal.clone();
         let selected_id = st.selected_id.clone();
         let selected_item = st.selected_item().cloned();
+        let row_menu_item = row_menu
+            .as_ref()
+            .and_then(|(id, _, _)| snapshot.items.iter().find(|i| &i.id == id).cloned());
         let tor_snapshot = TorrentSearchSnapshot {
             results: st.tor_results.clone(),
             category: st.tor_category,
@@ -596,12 +618,17 @@ impl Render for SlipstreamWindow {
             let inst_fps = (1.0 / dt).clamp(1.0, 500.0);
             self.fps_ema = self.fps_ema * 0.85 + inst_fps * 0.15;
         }
-        let insp_target = if inspector_open { 300.0 } else { 0.0 };
-        if (self.inspector_spring.target - insp_target).abs() > 0.1 {
-            self.inspector_spring.set_target(insp_target, eff_motion);
+        let insp_pref = cfg.inspector_width_px.clamp(260, 440) as f32;
+        let insp_target = if inspector_open { insp_pref } else { 0.0 };
+        if self.resizing_inspector {
+            self.inspector_spring = Spring::at(insp_target, eff_motion);
+        } else {
+            if (self.inspector_spring.target - insp_target).abs() > 0.1 {
+                self.inspector_spring.set_target(insp_target, eff_motion);
+            }
+            self.inspector_spring.step(dt);
         }
-        self.inspector_spring.step(dt);
-        let insp_w = self.inspector_spring.pos.clamp(0.0, 320.0);
+        let insp_w = self.inspector_spring.pos.clamp(0.0, 440.0);
         if !self.inspector_spring.settled() {
             window.request_animation_frame();
         }
@@ -624,11 +651,11 @@ impl Render for SlipstreamWindow {
                     .text_color(p.text)
                     .child("Slipstream"),
             )
-            .child(badge(
-                if linked { "rustyfiles look" } else { "standalone" },
-                p.accent_text,
-                p.accent.opacity(0.9),
-            ));
+            .child(if linked {
+                badge("rustyfiles look", p.accent_text, p.accent.opacity(0.9))
+            } else {
+                badge("standalone", p.text_secondary, p.content_bg)
+            });
 
         let titlebar = TitleBar {
             surface: TitleSurface::Window {
@@ -819,9 +846,9 @@ impl Render for SlipstreamWindow {
                 .child(queue_row("q-don", s.done, Some(IconName::CircleCheck), done_n, queue_filter == QueueFilter::Complete, glass_on, hwnd, anim_on, &p, self.state.clone(), QueueFilter::Complete, None))
                 .child(queue_row("q-fai", s.failed, Some(IconName::CircleAlert), failed_n, queue_filter == QueueFilter::Failed, glass_on, hwnd, anim_on, &p, self.state.clone(), QueueFilter::Failed, None))
                 .child(sidebar_section_header(s.types, &p))
-                .child(queue_row("c-arc", s.archives, Some(IconName::Archive), 0, category_filter == Some(FileCategory::Archives), glass_on, hwnd, anim_on, &p, self.state.clone(), QueueFilter::All, Some(FileCategory::Archives)))
-                .child(queue_row("c-med", s.media, Some(IconName::FileVideoCamera), 0, category_filter == Some(FileCategory::Media), glass_on, hwnd, anim_on, &p, self.state.clone(), QueueFilter::All, Some(FileCategory::Media)))
-                .child(queue_row("c-sof", s.software, Some(IconName::Package), 0, category_filter == Some(FileCategory::Software), glass_on, hwnd, anim_on, &p, self.state.clone(), QueueFilter::All, Some(FileCategory::Software)))
+                .child(queue_row("c-arc", s.archives, Some(IconName::Archive), arc_n, category_filter == Some(FileCategory::Archives), glass_on, hwnd, anim_on, &p, self.state.clone(), QueueFilter::All, Some(FileCategory::Archives)))
+                .child(queue_row("c-med", s.media, Some(IconName::FileVideoCamera), med_n, category_filter == Some(FileCategory::Media), glass_on, hwnd, anim_on, &p, self.state.clone(), QueueFilter::All, Some(FileCategory::Media)))
+                .child(queue_row("c-sof", s.software, Some(IconName::Package), sof_n, category_filter == Some(FileCategory::Software), glass_on, hwnd, anim_on, &p, self.state.clone(), QueueFilter::All, Some(FileCategory::Software)))
                 .child(sidebar_section_header(s.drives, &p))
                 .children(snapshot.drives.iter().map(|d| {
                     let used = if d.total_bytes > 0 {
@@ -856,39 +883,164 @@ impl Render for SlipstreamWindow {
         let list_palette = p.clone();
         let list_cfg = cfg.clone();
         let center: AnyElement = if list_count == 0 {
-            let st_empty = self.state.clone();
-            let i_empty = self.inputs.clone();
+            let st_empty_add = self.state.clone();
+            let i_empty_add = self.inputs.clone();
+            let st_empty_tor = self.state.clone();
+            let i_empty_tor = self.inputs.clone();
+            let st_empty_file = self.state.clone();
+            let st_empty_mag = self.state.clone();
             v_flex()
                 .flex_1()
                 .items_center()
                 .justify_center()
-                .gap(px(14.0))
-                .child(Icon::new(IconName::Download).size(px(30.0)).text_color(p.text_tertiary))
+                .p(px(24.0))
                 .child(
-                    div()
-                        .text_size(px(p.px_scaled(13.0)))
-                        .text_color(p.text_tertiary)
-                        .child(s.empty_downloads),
+                    v_flex()
+                        .w(px(520.0))
+                        .max_w(gpui::relative(0.92))
+                        .p(px(28.0))
+                        .gap(px(14.0))
+                        .items_center()
+                        .rounded(px(14.0))
+                        .border_1()
+                        .border_color(p.divider)
+                        .bg(p.sidebar_bg.opacity(0.65))
+                        .child(
+                            div()
+                                .size(px(54.0))
+                                .rounded(px(14.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(p.accent.opacity(0.14))
+                                .border_1()
+                                .border_color(p.accent.opacity(0.28))
+                                .child(
+                                    Icon::new(IconName::ArrowDownToLine)
+                                        .size(px(24.0))
+                                        .text_color(p.accent),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .text_size(px(p.px_scaled(16.0)))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child("Ready to download"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(p.px_scaled(12.2)))
+                                        .text_color(p.text_secondary)
+                                        .text_center()
+                                        .child(
+                                            "Add a direct link, open a .torrent file, paste a magnet URI, or search legal torrents.",
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .justify_center()
+                                .gap(px(8.0))
+                                .pt(px(4.0))
+                                .child(button(
+                                    "empty-add-btn",
+                                    s.add_download,
+                                    Some(IconName::Plus),
+                                    true,
+                                    &p,
+                                    move |_, window, cx| {
+                                        let clip = clipboard_url(cx);
+                                        if !clip.is_empty() {
+                                            i_empty_add.add_url.update(cx, |inp, cx| inp.set_value(clip, window, cx));
+                                        }
+                                        st_empty_add.update(cx, |st, cx| {
+                                            st.open_add_modal(String::new());
+                                            cx.notify();
+                                        });
+                                        i_empty_add.focus_add_url(window, cx);
+                                    },
+                                ))
+                                .child(button(
+                                    "empty-tor-btn",
+                                    "Search Torrents",
+                                    Some(IconName::Magnet),
+                                    false,
+                                    &p,
+                                    move |_, window, cx| {
+                                        st_empty_tor.update(cx, |st, cx| {
+                                            st.open_torrent_search();
+                                            cx.notify();
+                                        });
+                                        i_empty_tor.focus_tor_query(window, cx);
+                                    },
+                                ))
+                                .child(button(
+                                    "empty-file-btn",
+                                    "Upload .torrent",
+                                    Some(IconName::Upload),
+                                    false,
+                                    &p,
+                                    move |_, _, cx| {
+                                        let st = st_empty_file.read(cx);
+                                        st.engine.send(EngineCommand::PickTorrentFile { hwnd: st.window_hwnd });
+                                    },
+                                ))
+                                .child(button(
+                                    "empty-mag-btn",
+                                    "Paste Magnet",
+                                    Some(IconName::Link),
+                                    false,
+                                    &p,
+                                    move |_, _, cx| {
+                                        let clip = clipboard_text(cx);
+                                        st_empty_mag.update(cx, |st, cx| {
+                                            st.submit_pasted_magnet(clip);
+                                            cx.notify();
+                                        });
+                                    },
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .justify_center()
+                                .gap(px(12.0))
+                                .pt(px(6.0))
+                                .text_size(px(p.px_scaled(11.0)))
+                                .text_color(p.text_tertiary)
+                                .child(h_flex().gap(px(4.0)).child(key_chip("Ctrl+N", &p)).child("Add"))
+                                .child(h_flex().gap(px(4.0)).child(key_chip("Ctrl+F", &p)).child("Torrents"))
+                                .child(h_flex().gap(px(4.0)).child(key_chip("Ctrl+K", &p)).child("Palette"))
+                                .child(h_flex().gap(px(4.0)).child(key_chip("Space", &p)).child("Inspector")),
+                        ),
                 )
-                .child(button(
-                    "empty-add-btn",
-                    s.add_download,
-                    Some(IconName::Plus),
-                    true,
-                    &p,
-                    move |_, window, cx| {
-                        let clip = clipboard_url(cx);
-                        if !clip.is_empty() {
-                            i_empty.add_url.update(cx, |inp, cx| inp.set_value(clip, window, cx));
-                        }
-                        st_empty.update(cx, |st, cx| { st.open_add_modal(String::new()); cx.notify(); });
-                        i_empty.focus_add_url(window, cx);
-                    },
-                ))
                 .into_any_element()
         } else {
+            let col_header = h_flex()
+                .h(px(26.0))
+                .w_full()
+                .flex_shrink_0()
+                .pl(px(60.0))
+                .pr(px(14.0))
+                .gap(px(8.0))
+                .border_b_1()
+                .border_color(p.divider)
+                .bg(p.sidebar_bg.opacity(0.45))
+                .text_size(px(p.px_scaled(10.5)))
+                .text_color(p.text_tertiary)
+                .child(div().flex_1().min_w_0().child("Name"))
+                .when(cfg.col_size, |el| el.child(metric_col(122.0, "Size", p.text_tertiary)))
+                .when(cfg.col_speed, |el| el.child(metric_col(82.0, "Speed", p.text_tertiary)))
+                .when(cfg.col_eta, |el| el.child(metric_col(54.0, "ETA", p.text_tertiary)))
+                .child(div().w(px(86.0)).flex_shrink_0().text_right().child("Actions"));
             let items_vec = filtered;
-            uniform_list(
+            let list_el = uniform_list(
                 "download-list",
                 list_count,
                 move |range: std::ops::Range<usize>, _window, _cx| {
@@ -915,7 +1067,20 @@ impl Render for SlipstreamWindow {
                         let hover = list_palette.hover;
                         let st_click = state_for_list.clone();
                         let row_id = item.id.clone();
+                        let st_rclick = state_for_list.clone();
+                        let rclick_id = item.id.clone();
                         let dbl_open_path = item.dest_path();
+
+                        let (cat_icon, cat_tint) = if item.is_torrent {
+                            (IconName::Magnet, list_palette.accent)
+                        } else {
+                            match item.category {
+                                FileCategory::Archives => (IconName::Archive, list_palette.warning),
+                                FileCategory::Media => (IconName::FileVideoCamera, list_palette.accent),
+                                FileCategory::Software => (IconName::Package, list_palette.success),
+                                FileCategory::Other => (IconName::File, list_palette.text_secondary),
+                            }
+                        };
 
                         let st_toggle = state_for_list.clone();
                         let toggle_item = item.clone();
@@ -968,6 +1133,9 @@ impl Render for SlipstreamWindow {
                                 .relative()
                                 .w_full()
                                 .h(px(row_height))
+                                .pl(px(14.0))
+                                .pr(px(14.0))
+                                .gap(px(12.0))
                                 .items_center()
                                 .border_b_1()
                                 .border_color(list_palette.divider)
@@ -978,8 +1146,21 @@ impl Render for SlipstreamWindow {
                                     el.child(glass_lens_probe(hwnd, SLOT_ROW_LENS, id_key, 8.0, anim_on))
                                 })
                                 .when(is_selected, |el| el.child(selection_pill(list_palette.accent)))
+                                .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, _, cx| {
+                                    let x = f32::from(ev.position.x);
+                                    let y = f32::from(ev.position.y);
+                                    st_rclick.update(cx, |st, cx| {
+                                        st.selected_id = Some(rclick_id.clone());
+                                        st.sync_inspect_gid();
+                                        st.open_menu = None;
+                                        st.row_menu = Some((rclick_id.clone(), x, y));
+                                        cx.notify();
+                                    });
+                                    cx.stop_propagation();
+                                })
                                 .on_click(move |ev, _, cx| {
                                     st_click.update(cx, |st, cx| {
+                                        st.row_menu = None;
                                         st.selected_id = Some(row_id.clone());
                                         st.sync_inspect_gid();
                                         if is_done && !is_missing && ev.click_count() >= 2 {
@@ -989,10 +1170,22 @@ impl Render for SlipstreamWindow {
                                     });
                                 })
                                 .child(
+                                    div()
+                                        .size(px(34.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(8.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(cat_tint.opacity(0.14))
+                                        .border_1()
+                                        .border_color(cat_tint.opacity(0.24))
+                                        .child(Icon::new(cat_icon).size(px(16.0)).text_color(cat_tint)),
+                                )
+                                .child(
                                     v_flex()
                                         .flex_1()
                                         .min_w_0()
-                                        .px(px(14.0))
                                         .py(px(if list_cfg.compact_rows { 5.0 } else { 7.0 }))
                                         .gap(px(if list_cfg.compact_rows { 3.0 } else { 5.0 }))
                                         .child(
@@ -1026,6 +1219,8 @@ impl Render for SlipstreamWindow {
                                                 .when(list_cfg.col_eta, |el| el.child(metric_col(54.0, eta_text, list_palette.text_tertiary)))
                                                 .child(
                                                     h_flex()
+                                                        .min_w(px(86.0))
+                                                        .justify_end()
                                                         .flex_shrink_0()
                                                         .gap(px(2.0))
                                                         .when(is_streamable, |el| {
@@ -1146,9 +1341,40 @@ impl Render for SlipstreamWindow {
                 },
             )
             .flex_1()
-            .h_full()
-            .into_any_element()
+            .h_full();
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(col_header)
+                .child(list_el)
+                .into_any_element()
         };
+
+        let insp_divider = (inspector_open && insp_w > 1.0).then(|| {
+            let active_drag = self.resizing_inspector;
+            let accent = p.accent;
+            let divider_c = p.divider;
+            div()
+                .id("insp-divider")
+                .w(px(5.0))
+                .h_full()
+                .flex_shrink_0()
+                .cursor_col_resize()
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(move |el| el.bg(accent.opacity(0.28)))
+                .when(active_drag, |el| el.bg(accent.opacity(0.42)))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.resizing_inspector = true;
+                    this.drag_start_x = f32::from(ev.position.x);
+                    this.drag_start_w = this.state.read(cx).settings.inspector_width_px.clamp(260, 440) as f32;
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .child(div().w(px(1.0)).h_full().bg(if active_drag { accent } else { divider_c }))
+        });
 
         let inspector = (insp_w > 1.0).then(|| {
             let mut panel = v_flex()
@@ -1331,11 +1557,11 @@ impl Render for SlipstreamWindow {
             panel
         });
 
-        let health_label = match &snapshot.health {
-            EngineHealth::Starting => "aria2c: Starting".to_string(),
-            EngineHealth::Healthy { version, .. } => format!("aria2c {version}: Healthy"),
-            EngineHealth::Restarting { attempt, .. } => format!("aria2c: Restarting (#{attempt})"),
-            EngineHealth::Unavailable { reason } => format!("aria2c: {reason}"),
+        let (health_label, health_dot, health_busy) = match &snapshot.health {
+            EngineHealth::Starting => ("aria2c: Starting".to_string(), p.warning, true),
+            EngineHealth::Healthy { version, .. } => (format!("aria2c {version}: Healthy"), p.success, false),
+            EngineHealth::Restarting { attempt, .. } => (format!("aria2c: Restarting (#{attempt})"), p.warning, true),
+            EngineHealth::Unavailable { reason } => (format!("aria2c: {reason}"), p.danger, false),
         };
 
         let limit_text = if snapshot.speed_limit.is_unlimited() {
@@ -1372,17 +1598,29 @@ impl Render for SlipstreamWindow {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.state.update(cx, |st, cx| { st.cycle_speed_limit(); cx.notify(); });
                                 })),
-                        ),
+                        )
+                        .when_some(status_toast, |el, msg| {
+                            el.child(badge(msg, p.accent, p.accent.opacity(0.16)))
+                        }),
                 )
                 .child(
                     h_flex()
                         .gap(px(12.0))
                         .when(cfg.show_fps_overlay, |el| {
                             el.child(badge(format!("{:.0} FPS", self.fps_ema), p.accent, p.selection))
+                                .child(format!("Motion: {}", eff_motion.label()))
+                                .child(format!("Material: {active_mat:?}"))
                         })
-                        .child(format!("Motion: {}", eff_motion.label()))
-                        .child(format!("Material: {active_mat:?}"))
-                        .child(health_label),
+                        .child(
+                            h_flex()
+                                .gap(px(6.0))
+                                .child(if health_busy {
+                                    Icon::pulsing(IconName::LoaderCircle, px(12.0), health_dot).into_any_element()
+                                } else {
+                                    div().size(px(7.0)).rounded_full().bg(health_dot).into_any_element()
+                                })
+                                .child(health_label),
+                        ),
                 )
         });
 
@@ -1440,6 +1678,14 @@ impl Render for SlipstreamWindow {
             &cfg,
             inspector_open,
         );
+        let vp = window.viewport_size();
+        let row_menu_clamped = row_menu.map(|(id, x, y)| {
+            let max_x = (f32::from(vp.width) - 226.0).max(8.0);
+            let max_y = (f32::from(vp.height) - 250.0).max(40.0);
+            (id, x.clamp(8.0, max_x), y.clamp(40.0, max_y))
+        });
+        let row_menu_overlay =
+            render_row_context_menu(row_menu_clamped, &p, self.state.clone(), row_menu_item);
         let modal_overlay = render_modal(
             &modal,
             &p,
@@ -1459,6 +1705,31 @@ impl Render for SlipstreamWindow {
             .bg(p.window_bg)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::handle_key))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if !this.resizing_inspector {
+                    return;
+                }
+                let delta = this.drag_start_x - f32::from(ev.position.x);
+                let next = (this.drag_start_w + delta).clamp(260.0, 440.0).round() as u32;
+                let changed = this.state.update(cx, |st, _| {
+                    if st.settings.inspector_width_px != next {
+                        st.settings.inspector_width_px = next;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if changed {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.resizing_inspector {
+                    this.resizing_inspector = false;
+                    this.state.update(cx, |st, _| st.persist_settings());
+                    cx.notify();
+                }
+            }))
             .child(titlebar)
             .children(menu_bar)
             .children(toolbar)
@@ -1469,10 +1740,12 @@ impl Render for SlipstreamWindow {
                     .items_stretch()
                     .children(sidebar)
                     .child(v_flex().flex_1().min_w_0().h_full().bg(p.content_bg).child(list_header).child(center))
+                    .children(insp_divider)
                     .children(inspector),
             )
             .children(status_bar)
             .children(menu_overlay)
+            .children(row_menu_overlay)
             .children(modal_overlay)
     }
 }

@@ -5,7 +5,7 @@ use dm_core::{PieceOrder, TorrentMark, TorrentTree, format_bytes};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px, uniform_list,
+    SharedString, StatefulInteractiveElement, Styled, div, px, relative, uniform_list,
 };
 use rf_ui::{Icon, IconName};
 
@@ -170,11 +170,10 @@ pub fn render_torrent_picker(
 
     v_flex()
         .id("tt-card")
-        .absolute()
-        .top(px(64.0))
-        .bottom(px(64.0))
-        .left(px(190.0))
-        .right(px(190.0))
+        .w(px(740.0))
+        .max_w(relative(0.94))
+        .h(px(580.0))
+        .max_h(relative(0.88))
         .p(px(16.0))
         .gap(px(10.0))
         .rounded(px(12.0))
@@ -207,6 +206,7 @@ pub fn render_torrent_picker(
                         })
                         .when(!magnet_uri.is_empty(), |el| {
                             let mag = magnet_uri.clone();
+                            let st_copy = state.clone();
                             el.child(button(
                                 "tt-copy-mag",
                                 "Copy Magnet",
@@ -215,6 +215,10 @@ pub fn render_torrent_picker(
                                 p,
                                 move |_, _, cx| {
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(mag.clone()));
+                                    st_copy.update(cx, |st, cx| {
+                                        st.set_status_toast("Magnet link copied to clipboard");
+                                        cx.notify();
+                                    });
                                 },
                             ))
                         }),

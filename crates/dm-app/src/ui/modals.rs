@@ -12,7 +12,7 @@ use dm_core::{
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt, AnyElement, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, div, hsla, px,
+    ParentElement, StatefulInteractiveElement, Styled, div, hsla, px, relative,
 };
 use rf_ui::IconName;
 use std::time::Duration;
@@ -119,10 +119,8 @@ pub fn render_modal(
             let short_mag = dm_core::short_source_label(magnet, 60);
             v_flex()
                 .id("mag-card")
-                .absolute()
-                .top(px(170.0))
-                .left(px(300.0))
-                .right(px(300.0))
+                .w(px(480.0))
+                .max_w(relative(0.92))
                 .p(px(18.0))
                 .gap(px(10.0))
                 .rounded(px(12.0))
@@ -136,7 +134,7 @@ pub fn render_modal(
                 .child(
                     h_flex()
                         .gap(px(8.0))
-                        .child(rf_ui::Icon::new(IconName::LoaderCircle).size(px(16.0)).text_color(p.accent))
+                        .child(rf_ui::Icon::pulsing(IconName::LoaderCircle, px(16.0), p.accent))
                         .child(
                             div()
                                 .text_size(px(p.px_scaled(14.5)))
@@ -196,12 +194,17 @@ pub fn render_modal(
     };
 
     let preset = settings_snapshot.motion_preset;
+    let frame = div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(20.0))
+        .child(card);
     let animated_card: AnyElement = if preset.is_enabled() && dm_win32::system_animations_enabled() {
         let ms = preset.reveal_ms().max(110);
-        div()
-            .absolute()
-            .inset_0()
-            .child(card)
+        frame
             .with_animation(
                 ("modal-pop", modal_key as usize),
                 Animation::new(Duration::from_millis(ms)).with_easing(move |t| preset.ease_spatial(t)),
@@ -209,7 +212,7 @@ pub fn render_modal(
             )
             .into_any_element()
     } else {
-        card
+        frame.into_any_element()
     };
 
     vec![scrim, animated_card]
@@ -243,10 +246,8 @@ fn render_palette(
 
     v_flex()
         .id("pal-card")
-        .absolute()
-        .top(px(86.0))
-        .left(px(260.0))
-        .right(px(260.0))
+        .w(px(620.0))
+        .max_w(relative(0.92))
         .p(px(16.0))
         .gap(px(10.0))
         .rounded(px(12.0))
@@ -359,10 +360,9 @@ fn render_add_url(
 
     v_flex()
         .id("add-card")
-        .absolute()
-        .top(px(80.0))
-        .left(px(250.0))
-        .right(px(250.0))
+        .w(px(640.0))
+        .max_w(relative(0.92))
+        .max_h(relative(0.90))
         .p(px(18.0))
         .gap(px(10.0))
         .rounded(px(12.0))
@@ -533,10 +533,8 @@ fn render_hot_swap(
 
     v_flex()
         .id("swap-card")
-        .absolute()
-        .top(px(110.0))
-        .left(px(250.0))
-        .right(px(250.0))
+        .w(px(580.0))
+        .max_w(relative(0.92))
         .p(px(18.0))
         .gap(px(10.0))
         .rounded(px(12.0))
@@ -1060,10 +1058,18 @@ fn render_options(
                 .child(section_label("BROWSER NATIVE MESSAGING HOST (CHROME / EDGE / BRAVE / FIREFOX)", p))
                 .child(h_flex().gap(px(8.0))
                     .child(button("opt-reg", "Register Host", Some(IconName::Globe), true, p, move |_, _, cx| {
-                        s_reg.read(cx).engine.send(EngineCommand::RegisterBrowserHost);
+                        s_reg.update(cx, |st, cx| {
+                            st.engine.send(EngineCommand::RegisterBrowserHost);
+                            st.set_status_toast("Browser native host registered");
+                            cx.notify();
+                        });
                     }))
                     .child(button("opt-unreg", "Unregister", Some(IconName::X), false, p, move |_, _, cx| {
-                        s_unreg.read(cx).engine.send(EngineCommand::UnregisterBrowserHost);
+                        s_unreg.update(cx, |st, cx| {
+                            st.engine.send(EngineCommand::UnregisterBrowserHost);
+                            st.set_status_toast("Browser native host removed");
+                            cx.notify();
+                        });
                     }))
                     .child(button("opt-open-cfg", "Open Config Folder", Some(IconName::FolderOpen), false, p, move |_, _, cx| {
                         s_cfg.read(cx).engine.send(EngineCommand::OpenFolder(cfg_path.clone()));
@@ -1146,10 +1152,9 @@ fn render_options(
 
     v_flex()
         .id("opt-card")
-        .absolute()
-        .top(px(64.0))
-        .left(px(180.0))
-        .right(px(180.0))
+        .w(px(740.0))
+        .max_w(relative(0.94))
+        .max_h(relative(0.88))
         .p(px(18.0))
         .gap(px(12.0))
         .rounded(px(12.0))
@@ -1162,7 +1167,15 @@ fn render_options(
         .on_click(|_, _, cx| cx.stop_propagation())
         .child(div().text_size(px(p.px_scaled(15.5))).text_color(p.text).child("Slipstream Options"))
         .child(tab_strip)
-        .child(body)
+        .child(
+            v_flex()
+                .id("opt-body-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .pr(px(4.0))
+                .child(body),
+        )
         .child(
             h_flex()
                 .justify_end()
@@ -1195,6 +1208,7 @@ fn render_options(
                         st.settings.bt_listen_port = bt_port_str.trim().to_string();
                         st.settings.bt_extra_trackers = bt_trk_str.trim().to_string();
                         st.persist_settings();
+                        st.set_status_toast("Settings saved & applied");
                         st.modal = ActiveModal::None;
                         cx.notify();
                     });
@@ -1216,10 +1230,8 @@ fn render_shortcuts(p: &ThemePalette, state: Entity<AppState>) -> AnyElement {
     ];
     v_flex()
         .id("keys-card")
-        .absolute()
-        .top(px(100.0))
-        .left(px(300.0))
-        .right(px(300.0))
+        .w(px(480.0))
+        .max_w(relative(0.92))
         .p(px(18.0))
         .gap(px(10.0))
         .rounded(px(12.0))
@@ -1247,10 +1259,8 @@ fn render_shortcuts(p: &ThemePalette, state: Entity<AppState>) -> AnyElement {
 fn render_about(p: &ThemePalette, state: Entity<AppState>, linked: bool) -> AnyElement {
     v_flex()
         .id("about-card")
-        .absolute()
-        .top(px(120.0))
-        .left(px(300.0))
-        .right(px(300.0))
+        .w(px(460.0))
+        .max_w(relative(0.92))
         .p(px(18.0))
         .gap(px(10.0))
         .rounded(px(12.0))
