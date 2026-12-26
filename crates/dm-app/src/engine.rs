@@ -11,9 +11,9 @@ use dm_bridge::{BridgeCommand, start_bridge};
 use dm_core::{
     AddDownloadRequest, AppSettings, DownloadItem, DownloadStatus, EngineHealth, EngineSnapshot,
     HotSwapRequest, InspectorDetail, PieceOrder, PostProcessOptions, SpeedLimit, TorrentCategory,
-    TorrentTree, base64_encode, build_archive_org_search_url, build_torznab_search_url,
-    classify_category, extract_filename, is_supported_url, parse_archive_org_response,
-    parse_torrent_metadata, parse_torznab_rss,
+    TorrentTree, base64_encode, build_archive_org_fallback_url, build_archive_org_search_url,
+    build_torznab_search_url, classify_category, extract_filename, is_supported_url,
+    parse_archive_org_response, parse_torrent_metadata, parse_torznab_rss, rank_by_relevance,
 };
 use dm_storage::Storage;
 use dm_win32::toast::{DEFAULT_APP_ID, show_toast};
@@ -26,6 +26,9 @@ use crate::state::{MagnetEvent, TorrentPreview, TorrentSearchOutcome};
 #[derive(Clone, Debug)]
 pub enum EngineCommand {
     AddDownload(AddDownloadRequest),
+    PickTorrentFile {
+        hwnd: isize,
+    },
     InspectTorrent(PathBuf),
     FetchMagnetMetadata {
         magnet: String,
@@ -303,9 +306,12 @@ impl EngineHandle {
                                     tokio::task::spawn_blocking(move || {
                                         let res = read_saved_metadata_torrent(&meta_dir, &info_hash);
                                         match res {
-                                            Ok((name, bytes, tree)) => {
+                                            Ok((meta, bytes, tree)) => {
+                                                let magnet_uri = meta.magnet_uri();
                                                 let _ = tx_p.try_send(TorrentPreview {
-                                                    name,
+                                                    name: meta.name,
+                                                    info_hash: meta.info_hash,
+                                                    magnet_uri,
                                                     base64: base64_encode(&bytes),
                                                     tree,
                                                     error: None,
@@ -516,6 +522,17 @@ impl EngineHandle {
                                     });
                                 }
                             }
+                            EngineCommand::PickTorrentFile { hwnd } => {
+                                let tx = cmd_tx_self.clone();
+                                std::thread::Builder::new()
+                                    .name("dm-file-dialog".into())
+                                    .spawn(move || {
+                                        if let Some(path) = dm_win32::pick_torrent_file(hwnd) {
+                                            let _ = tx.try_send(EngineCommand::InspectTorrent(path));
+                                        }
+                                    })
+                                    .ok();
+                            }
                             EngineCommand::InspectTorrent(path) => {
                                 let tx = torrent_tx.clone();
                                 tokio::task::spawn_blocking(move || {
@@ -526,23 +543,25 @@ impl EngineHandle {
                                             let count = meta.files.len();
                                             let suggested: Vec<usize> = (0..count).collect();
                                             let tree = TorrentTree::new(&meta.files, &suggested);
-                                            Ok((meta.name, base64_encode(&bytes), tree))
+                                            Ok((meta, base64_encode(&bytes), tree))
                                         }) {
-                                        Ok((name, base64, tree)) => TorrentPreview {
-                                            name,
-                                            base64,
-                                            tree,
-                                            error: None,
-                                        },
-                                        Err(e) => TorrentPreview {
-                                            name: path
-                                                .file_name()
+                                        Ok((meta, base64, tree)) => {
+                                            let magnet_uri = meta.magnet_uri();
+                                            TorrentPreview {
+                                                name: meta.name,
+                                                info_hash: meta.info_hash,
+                                                magnet_uri,
+                                                base64,
+                                                tree,
+                                                error: None,
+                                            }
+                                        }
+                                        Err(e) => TorrentPreview::err(
+                                            path.file_name()
                                                 .map(|n| n.to_string_lossy().into_owned())
                                                 .unwrap_or_else(|| "torrent".into()),
-                                            base64: String::new(),
-                                            tree: TorrentTree::new(&[], &[]),
-                                            error: Some(e),
-                                        },
+                                            e,
+                                        ),
                                     };
                                     let _ = tx.try_send(preview);
                                 });
@@ -956,14 +975,15 @@ async fn run_torrent_search(
     }
 
     // 2. Built-in public-domain / open-source Internet Archive torrent search.
+    //    Strict `title:(w1 AND w2)` first for high precision; fall back to `title OR subject`
+    //    only when strict title search returns zero rows.
     let ia_url = build_archive_org_search_url(&query, category, page_size, page);
+    let mut ia_count = 0usize;
     match http.get(&ia_url).send().await {
         Ok(resp) if resp.status().is_success() => match resp.text().await {
             Ok(body) => match parse_archive_org_response(&body, category) {
                 Ok(items) => {
-                    if items.len() >= page_size {
-                        has_more = true;
-                    }
+                    ia_count = items.len();
                     results.extend(items);
                 }
                 Err(e) => errors.push(e),
@@ -976,6 +996,22 @@ async fn run_torrent_search(
         )),
         Err(e) => errors.push(format!("Internet Archive request failed: {e}")),
     }
+
+    if ia_count == 0 && !query.trim().is_empty() {
+        let fb_url = build_archive_org_fallback_url(&query, category, page_size, page);
+        if let Ok(resp) = http.get(&fb_url).send().await
+            && resp.status().is_success()
+            && let Ok(body) = resp.text().await
+            && let Ok(items) = parse_archive_org_response(&body, category)
+        {
+            ia_count = items.len();
+            results.extend(items);
+        }
+    }
+    if ia_count >= page_size {
+        has_more = true;
+    }
+    rank_by_relevance(&mut results, &query);
 
     let error = if results.is_empty() && !errors.is_empty() {
         Some(errors.join(" • "))
@@ -999,7 +1035,7 @@ async fn run_torrent_search(
 fn read_saved_metadata_torrent(
     meta_dir: &Path,
     info_hash: &str,
-) -> Result<(String, Vec<u8>, TorrentTree), String> {
+) -> Result<(dm_core::TorrentMetadata, Vec<u8>, TorrentTree), String> {
     let mut candidate = if !info_hash.trim().is_empty() {
         let p = meta_dir.join(format!("{}.torrent", info_hash.trim().to_ascii_lowercase()));
         p.is_file().then_some(p)
@@ -1022,7 +1058,7 @@ fn read_saved_metadata_torrent(
     let meta = parse_torrent_metadata(&bytes)?;
     let suggested: Vec<usize> = (0..meta.files.len()).collect();
     let tree = TorrentTree::new(&meta.files, &suggested);
-    Ok((meta.name, bytes, tree))
+    Ok((meta, bytes, tree))
 }
 
 async fn fetch_and_parse_torrent(url: &str, fallback_name: &str) -> TorrentPreview {
@@ -1033,68 +1069,56 @@ async fn fetch_and_parse_torrent(url: &str, fallback_name: &str) -> TorrentPrevi
     {
         Ok(c) => c,
         Err(e) => {
-            return TorrentPreview {
-                name: fallback_name.to_string(),
-                base64: String::new(),
-                tree: TorrentTree::new(&[], &[]),
-                error: Some(format!("HTTP client init failed: {e}")),
-            };
+            return TorrentPreview::err(
+                fallback_name.to_string(),
+                format!("HTTP client init failed: {e}"),
+            );
         }
     };
     let resp = match http.get(url).send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
-            return TorrentPreview {
-                name: fallback_name.to_string(),
-                base64: String::new(),
-                tree: TorrentTree::new(&[], &[]),
-                error: Some(format!("Failed to download .torrent (HTTP {})", r.status().as_u16())),
-            };
+            return TorrentPreview::err(
+                fallback_name.to_string(),
+                format!("Failed to download .torrent (HTTP {})", r.status().as_u16()),
+            );
         }
         Err(e) => {
-            return TorrentPreview {
-                name: fallback_name.to_string(),
-                base64: String::new(),
-                tree: TorrentTree::new(&[], &[]),
-                error: Some(format!("Failed to download .torrent: {e}")),
-            };
+            return TorrentPreview::err(
+                fallback_name.to_string(),
+                format!("Failed to download .torrent: {e}"),
+            );
         }
     };
     let bytes = match resp.bytes().await {
         Ok(b) if b.len() <= 16 * 1024 * 1024 => b,
         Ok(_) => {
-            return TorrentPreview {
-                name: fallback_name.to_string(),
-                base64: String::new(),
-                tree: TorrentTree::new(&[], &[]),
-                error: Some(".torrent file exceeds 16 MiB limit".into()),
-            };
+            return TorrentPreview::err(
+                fallback_name.to_string(),
+                ".torrent file exceeds 16 MiB limit".into(),
+            );
         }
         Err(e) => {
-            return TorrentPreview {
-                name: fallback_name.to_string(),
-                base64: String::new(),
-                tree: TorrentTree::new(&[], &[]),
-                error: Some(format!("Failed reading .torrent bytes: {e}")),
-            };
+            return TorrentPreview::err(
+                fallback_name.to_string(),
+                format!("Failed reading .torrent bytes: {e}"),
+            );
         }
     };
     match parse_torrent_metadata(&bytes) {
         Ok(meta) => {
             let suggested: Vec<usize> = (0..meta.files.len()).collect();
+            let magnet_uri = meta.magnet_uri();
             TorrentPreview {
                 name: meta.name,
+                info_hash: meta.info_hash,
+                magnet_uri,
                 base64: base64_encode(&bytes),
                 tree: TorrentTree::new(&meta.files, &suggested),
                 error: None,
             }
         }
-        Err(e) => TorrentPreview {
-            name: fallback_name.to_string(),
-            base64: String::new(),
-            tree: TorrentTree::new(&[], &[]),
-            error: Some(e),
-        },
+        Err(e) => TorrentPreview::err(fallback_name.to_string(), e),
     }
 }
 

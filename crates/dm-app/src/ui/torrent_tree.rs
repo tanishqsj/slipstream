@@ -4,19 +4,22 @@
 use dm_core::{PieceOrder, TorrentMark, TorrentTree, format_bytes};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px, uniform_list,
+    AnyElement, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, px, uniform_list,
 };
 use rf_ui::{Icon, IconName};
 
 use crate::engine::EngineCommand;
 use crate::state::{ActiveModal, AppState};
 use crate::theme::ThemePalette;
-use crate::ui::widgets::{button, choice_chip, h_flex, v_flex};
+use crate::ui::widgets::{badge, button, choice_chip, h_flex, v_flex};
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_torrent_picker(
     name: String,
+    info_hash: String,
+    magnet_uri: String,
+    duplicate: bool,
     base64: String,
     tree: TorrentTree,
     piece_order: PieceOrder,
@@ -166,6 +169,7 @@ pub fn render_torrent_picker(
     .h_full();
 
     v_flex()
+        .id("tt-card")
         .absolute()
         .top(px(64.0))
         .bottom(px(64.0))
@@ -178,6 +182,9 @@ pub fn render_torrent_picker(
         .border_color(p.border)
         .bg(p.card_bg)
         .shadow_md()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
         .child(
             v_flex()
                 .gap(px(2.0))
@@ -194,13 +201,42 @@ pub fn render_torrent_picker(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text)
                                 .child(name.clone()),
-                        ),
+                        )
+                        .when(duplicate, |el| {
+                            el.child(badge("Already in list", p.text, p.warning.opacity(0.32)))
+                        })
+                        .when(!magnet_uri.is_empty(), |el| {
+                            let mag = magnet_uri.clone();
+                            el.child(button(
+                                "tt-copy-mag",
+                                "Copy Magnet",
+                                Some(IconName::Copy),
+                                false,
+                                p,
+                                move |_, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(mag.clone()));
+                                },
+                            ))
+                        }),
                 )
                 .child(
-                    div()
-                        .text_size(px(p.px_scaled(12.0)))
-                        .text_color(p.text_secondary)
-                        .child("Select files to download (folders toggle all descendants)"),
+                    h_flex()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(p.px_scaled(12.0)))
+                                .text_color(p.text_secondary)
+                                .child("Select files to download (folders toggle all descendants)"),
+                        )
+                        .when(!info_hash.is_empty(), |el| {
+                            let short: String = info_hash.chars().take(12).collect();
+                            el.child(badge(
+                                format!("btih:{short}…"),
+                                p.text_tertiary,
+                                p.content_bg,
+                            ))
+                        }),
                 ),
         )
         .child(

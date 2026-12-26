@@ -340,9 +340,18 @@ impl SlipstreamWindow {
                                 error: Some(err),
                             };
                         } else {
+                            let ih_lower = preview.info_hash.to_ascii_lowercase();
+                            let duplicate = st.snapshot.items.iter().any(|it| {
+                                (!ih_lower.is_empty()
+                                    && it.url.to_ascii_lowercase().contains(&ih_lower))
+                                    || (it.is_torrent && it.name.eq_ignore_ascii_case(&preview.name))
+                            });
                             st.open_menu = None;
                             st.modal = ActiveModal::TorrentPicker {
                                 name: preview.name,
+                                info_hash: preview.info_hash,
+                                magnet_uri: preview.magnet_uri,
+                                duplicate,
                                 base64: preview.base64,
                                 tree: preview.tree,
                                 piece_order: st.settings.default_piece_order,
@@ -522,6 +531,9 @@ impl Render for SlipstreamWindow {
         let hwnd = hwnd_of(window);
         if hwnd != 0 {
             self.hwnd = hwnd;
+            if self.state.read(cx).window_hwnd != hwnd {
+                self.state.update(cx, |st, _| st.window_hwnd = hwnd);
+            }
         }
 
         let (eff_look, eff_mat, rf_theme) = {
@@ -660,6 +672,8 @@ impl Render for SlipstreamWindow {
             let i_cmd = self.inputs.clone();
             let st_tor = self.state.clone();
             let i_tor = self.inputs.clone();
+            let st_upload = self.state.clone();
+            let st_mag = self.state.clone();
 
             h_flex()
                 .h(px(40.0))
@@ -680,6 +694,14 @@ impl Render for SlipstreamWindow {
                 .child(toolbar_btn("tb-tor-search", IconName::Magnet, Some("Torrents"), "Search torrents (Ctrl+F)", matches!(modal, ActiveModal::TorrentSearch), true, &p, move |_, window, cx| {
                     st_tor.update(cx, |st, cx| { st.open_torrent_search(); cx.notify(); });
                     i_tor.focus_tor_query(window, cx);
+                }))
+                .child(toolbar_btn("tb-tor-file", IconName::Upload, None, "Open .torrent file…", false, true, &p, move |_, _, cx| {
+                    let st = st_upload.read(cx);
+                    st.engine.send(EngineCommand::PickTorrentFile { hwnd: st.window_hwnd });
+                }))
+                .child(toolbar_btn("tb-paste-mag", IconName::Link, None, "Paste magnet link from clipboard", false, true, &p, move |_, _, cx| {
+                    let clip = clipboard_text(cx);
+                    st_mag.update(cx, |st, cx| { st.submit_pasted_magnet(clip); cx.notify(); });
                 }))
                 .child(toolbar_btn("tb-res", IconName::Play, Some("Resume"), "Resume selected", false, has_sel && sel_paused, &p, move |_, _, cx| {
                     st_res.update(cx, |st, _| {

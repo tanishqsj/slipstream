@@ -11,8 +11,8 @@ use dm_core::{
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt, AnyElement, Entity, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, hsla, px,
+    Animation, AnimationExt, AnyElement, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, StatefulInteractiveElement, Styled, div, hsla, px,
 };
 use rf_ui::IconName;
 use std::time::Duration;
@@ -94,12 +94,18 @@ pub fn render_modal(
         }
         ActiveModal::TorrentPicker {
             name,
+            info_hash,
+            magnet_uri,
+            duplicate,
             base64,
             tree,
             piece_order,
             error,
         } => crate::ui::torrent_tree::render_torrent_picker(
             name.clone(),
+            info_hash.clone(),
+            magnet_uri.clone(),
+            *duplicate,
             base64.clone(),
             tree.clone(),
             *piece_order,
@@ -112,6 +118,7 @@ pub fn render_modal(
             let cancel_gid = gid.clone();
             let short_mag = dm_core::short_source_label(magnet, 60);
             v_flex()
+                .id("mag-card")
                 .absolute()
                 .top(px(170.0))
                 .left(px(300.0))
@@ -123,6 +130,9 @@ pub fn render_modal(
                 .border_color(p.border)
                 .bg(p.card_bg)
                 .shadow_md()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
                     h_flex()
                         .gap(px(8.0))
@@ -232,6 +242,7 @@ fn render_palette(
     let st_close = state;
 
     v_flex()
+        .id("pal-card")
         .absolute()
         .top(px(86.0))
         .left(px(260.0))
@@ -243,6 +254,9 @@ fn render_palette(
         .border_color(p.border)
         .bg(p.card_bg)
         .shadow_md()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
         .child(
             h_flex()
                 .justify_between()
@@ -337,11 +351,14 @@ fn render_add_url(
 
     let st_chk_s = state.clone();
     let st_chk_v = state.clone();
+    let st_upload = state.clone();
+    let st_mag = state.clone();
     let st_ok = state.clone();
     let i_ok = inputs.clone();
     let st_cancel = state;
 
     v_flex()
+        .id("add-card")
         .absolute()
         .top(px(80.0))
         .left(px(250.0))
@@ -353,7 +370,30 @@ fn render_add_url(
         .border_color(p.border)
         .bg(p.card_bg)
         .shadow_md()
-        .child(div().text_size(px(p.px_scaled(15.0))).text_color(p.text).child(s.add_download))
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(
+            h_flex()
+                .justify_between()
+                .gap(px(8.0))
+                .child(div().text_size(px(p.px_scaled(15.0))).text_color(p.text).child(s.add_download))
+                .child(
+                    h_flex()
+                        .gap(px(6.0))
+                        .child(button("add-upload-tor", "Upload .torrent", Some(IconName::Upload), false, p, move |_, _, cx| {
+                            let st = st_upload.read(cx);
+                            st.engine.send(EngineCommand::PickTorrentFile { hwnd: st.window_hwnd });
+                        }))
+                        .child(button("add-paste-mag", "Paste Magnet", Some(IconName::Link), false, p, move |_, _, cx| {
+                            let clip = clipboard_text(cx);
+                            st_mag.update(cx, |st, cx| {
+                                st.submit_pasted_magnet(clip);
+                                cx.notify();
+                            });
+                        })),
+                ),
+        )
         .child(section_label("DOWNLOAD URL (HTTP / HTTPS / MAGNET / .TORRENT PATH)", p))
         .child(rf_input_row(
             "add-url",
@@ -492,6 +532,7 @@ fn render_hot_swap(
     let st_cancel = state;
 
     v_flex()
+        .id("swap-card")
         .absolute()
         .top(px(110.0))
         .left(px(250.0))
@@ -503,6 +544,9 @@ fn render_hot_swap(
         .border_color(p.border)
         .bg(p.card_bg)
         .shadow_md()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
         .child(div().text_size(px(p.px_scaled(14.5))).text_color(p.text).child(format!("{}: {name}", s.hot_swap_url)))
         .child(div().text_size(px(p.px_scaled(12.0))).text_color(p.text_secondary).child("Enter a fresh signed CDN URL to resume from the exact byte stopped at."))
         .child(rf_input_row(
@@ -1101,6 +1145,7 @@ fn render_options(
     let st_done = state;
 
     v_flex()
+        .id("opt-card")
         .absolute()
         .top(px(64.0))
         .left(px(180.0))
@@ -1112,6 +1157,9 @@ fn render_options(
         .border_color(p.border)
         .bg(p.card_bg)
         .shadow_md()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
         .child(div().text_size(px(p.px_scaled(15.5))).text_color(p.text).child("Slipstream Options"))
         .child(tab_strip)
         .child(body)
@@ -1167,6 +1215,7 @@ fn render_shortcuts(p: &ThemePalette, state: Entity<AppState>) -> AnyElement {
         ("Esc", "Close active menu or dialog"),
     ];
     v_flex()
+        .id("keys-card")
         .absolute()
         .top(px(100.0))
         .left(px(300.0))
@@ -1178,6 +1227,9 @@ fn render_shortcuts(p: &ThemePalette, state: Entity<AppState>) -> AnyElement {
         .border_color(p.border)
         .bg(p.card_bg)
         .shadow_md()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
         .child(div().text_size(px(p.px_scaled(15.0))).text_color(p.text).child("Keyboard Shortcuts"))
         .children(rows.into_iter().map(|(k, desc)| {
             h_flex()
@@ -1194,6 +1246,7 @@ fn render_shortcuts(p: &ThemePalette, state: Entity<AppState>) -> AnyElement {
 
 fn render_about(p: &ThemePalette, state: Entity<AppState>, linked: bool) -> AnyElement {
     v_flex()
+        .id("about-card")
         .absolute()
         .top(px(120.0))
         .left(px(300.0))
@@ -1205,6 +1258,9 @@ fn render_about(p: &ThemePalette, state: Entity<AppState>, linked: bool) -> AnyE
         .border_color(p.border)
         .bg(p.card_bg)
         .shadow_md()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
         .child(div().text_size(px(p.px_scaled(16.0))).text_color(p.text).child("Slipstream 0.1.0"))
         .child(div().text_size(px(12.0)).text_color(p.text_secondary).child(
             "Native Windows 11 download manager built on rustyfiles' rf-gpui, rf-ui, and rf-glass stack, powered by a supervised aria2c sidecar.",

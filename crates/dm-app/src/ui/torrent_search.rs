@@ -4,8 +4,8 @@
 
 use dm_core::{TorrentCategory, TorrentSearchResult, TorrentSort, format_bytes};
 use gpui::{
-    AnyElement, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    Styled, div, px, uniform_list,
+    AnyElement, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, px, uniform_list,
 };
 use rf_ui::{Icon, IconName};
 
@@ -46,6 +46,8 @@ pub fn render_torrent_search(
     let i_go = inputs.tor_query.clone();
     let st_go = state.clone();
     let st_more = state.clone();
+    let st_upload = state.clone();
+    let st_mag = state.clone();
     let st_close = state.clone();
 
     let mut cat_strip = h_flex().gap(px(6.0));
@@ -230,6 +232,7 @@ pub fn render_torrent_search(
     };
 
     v_flex()
+        .id("ts-card")
         .absolute()
         .top(px(54.0))
         .bottom(px(54.0))
@@ -242,6 +245,9 @@ pub fn render_torrent_search(
         .border_color(p.border)
         .bg(p.card_bg)
         .shadow_md()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
         .child(
             h_flex()
                 .justify_between()
@@ -266,12 +272,41 @@ pub fn render_torrent_search(
                             p.content_bg,
                         )),
                 )
-                .child(button("ts-close", "Close", None, false, p, move |_, _, cx| {
-                    st_close.update(cx, |st, cx| {
-                        st.modal = ActiveModal::None;
-                        cx.notify();
-                    });
-                })),
+                .child(
+                    h_flex()
+                        .gap(px(6.0))
+                        .child(button(
+                            "ts-upload",
+                            "Upload .torrent",
+                            Some(IconName::Upload),
+                            false,
+                            p,
+                            move |_, _, cx| {
+                                let st = st_upload.read(cx);
+                                st.engine.send(EngineCommand::PickTorrentFile { hwnd: st.window_hwnd });
+                            },
+                        ))
+                        .child(button(
+                            "ts-paste-mag",
+                            "Paste Magnet",
+                            Some(IconName::Link),
+                            false,
+                            p,
+                            move |_, _, cx| {
+                                let clip = clipboard_text(cx);
+                                st_mag.update(cx, |st, cx| {
+                                    st.submit_pasted_magnet(clip);
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .child(button("ts-close", "Close", None, false, p, move |_, _, cx| {
+                            st_close.update(cx, |st, cx| {
+                                st.modal = ActiveModal::None;
+                                cx.notify();
+                            });
+                        })),
+                ),
         )
         .child(
             h_flex()

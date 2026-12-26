@@ -10,7 +10,7 @@ use dm_core::{
     AddDownloadRequest, AppSettings, DownloadItem, DownloadStatus, EngineSnapshot, FileCategory,
     HotSwapRequest, InspectorDetail, Locale, LookColors, LookConfig, PieceOrder, QueueFilter,
     SpeedLimit, Strings, TorrentCategory, TorrentSearchResult, TorrentSort, TorrentTree,
-    WindowMaterial, merge_unique_results, sort_search_results,
+    WindowMaterial, merge_unique_results, rank_by_relevance, sort_search_results,
 };
 
 use crate::engine::{EngineCommand, EngineHandle};
@@ -20,9 +20,24 @@ use crate::theme::ThemePalette;
 #[derive(Clone, Debug)]
 pub struct TorrentPreview {
     pub name: String,
+    pub info_hash: String,
+    pub magnet_uri: String,
     pub base64: String,
     pub tree: TorrentTree,
     pub error: Option<String>,
+}
+
+impl TorrentPreview {
+    pub fn err(name: String, reason: String) -> Self {
+        Self {
+            name,
+            info_hash: String::new(),
+            magnet_uri: String::new(),
+            base64: String::new(),
+            tree: TorrentTree::new(&[], &[]),
+            error: Some(reason),
+        }
+    }
 }
 
 /// Completed torrent search response returned off-thread from Internet Archive / Torznab.
@@ -94,6 +109,9 @@ pub enum ActiveModal {
     HotSwap { id: String, name: String, error: Option<String> },
     TorrentPicker {
         name: String,
+        info_hash: String,
+        magnet_uri: String,
+        duplicate: bool,
         base64: String,
         tree: TorrentTree,
         piece_order: PieceOrder,
@@ -126,6 +144,7 @@ pub struct AppState {
     pub detail: Option<InspectorDetail>,
     pub open_menu: Option<MenuId>,
     pub modal: ActiveModal,
+    pub window_hwnd: isize,
     pub tor_category: TorrentCategory,
     pub tor_sort: TorrentSort,
     pub tor_loading: bool,
@@ -188,6 +207,7 @@ impl AppState {
             detail: None,
             open_menu: None,
             modal: ActiveModal::None,
+            window_hwnd: 0,
             tor_category: TorrentCategory::All,
             tor_sort: TorrentSort::Relevance,
             tor_loading: false,
@@ -344,7 +364,42 @@ impl AppState {
         } else {
             self.tor_results = outcome.results;
         }
-        sort_search_results(&mut self.tor_results, self.tor_sort);
+        if self.tor_sort == TorrentSort::Relevance {
+            rank_by_relevance(&mut self.tor_results, &self.tor_last_query);
+        } else {
+            sort_search_results(&mut self.tor_results, self.tor_sort);
+        }
+    }
+
+    pub fn submit_pasted_magnet(&mut self, raw: String) -> bool {
+        let trimmed = raw.trim().trim_matches('"').to_string();
+        if !trimmed.to_ascii_lowercase().starts_with("magnet:?") {
+            self.open_menu = None;
+            self.modal = ActiveModal::AddUrl {
+                shrink_in_place: self.settings.default_shrink_in_place,
+                verify_sha256: self.settings.default_verify_sha256,
+                error: Some("Clipboard does not contain a magnet:? link. Paste it below or upload a .torrent file.".into()),
+            };
+            return false;
+        }
+        self.open_menu = None;
+        if self.settings.pick_magnet_files {
+            self.engine
+                .send(EngineCommand::FetchMagnetMetadata { magnet: trimmed.clone() });
+            self.modal = ActiveModal::FetchingMagnet {
+                gid: None,
+                magnet: trimmed,
+            };
+        } else {
+            self.engine.send(EngineCommand::AddDownload(AddDownloadRequest {
+                url: trimmed,
+                dir: Some(self.settings.default_download_dir.clone()),
+                max_connections: self.settings.max_connections_per_server,
+                ..Default::default()
+            }));
+            self.modal = ActiveModal::None;
+        }
+        true
     }
 
     pub fn sync_inspect_gid(&self) {
@@ -358,7 +413,11 @@ impl AppState {
 
     pub fn set_torrent_sort(&mut self, sort: TorrentSort) {
         self.tor_sort = sort;
-        sort_search_results(&mut self.tor_results, sort);
+        if sort == TorrentSort::Relevance {
+            rank_by_relevance(&mut self.tor_results, &self.tor_last_query);
+        } else {
+            sort_search_results(&mut self.tor_results, sort);
+        }
     }
 
     pub fn submit_add_url(

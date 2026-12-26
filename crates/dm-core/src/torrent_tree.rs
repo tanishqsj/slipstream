@@ -267,11 +267,29 @@ impl TorrentTree {
     }
 }
 
-/// Parsed `.torrent` name and `(relative_path, size_bytes)` file list.
+/// Parsed `.torrent` name, file list, exact SHA-1 `info_hash`, and tracker announce URLs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TorrentMetadata {
     pub name: String,
+    pub info_hash: String,
+    pub trackers: Vec<String>,
     pub files: Vec<(String, u64)>,
+}
+
+impl TorrentMetadata {
+    /// Builds a standard BEP 9 `magnet:?` URI using the exact `info_hash`, display name, and trackers.
+    pub fn magnet_uri(&self) -> String {
+        let mut out = format!(
+            "magnet:?xt=urn:btih:{}&dn={}",
+            self.info_hash,
+            crate::torrent_search::url_encode(&self.name)
+        );
+        for tr in self.trackers.iter().take(8) {
+            out.push_str("&tr=");
+            out.push_str(&crate::torrent_search::url_encode(tr));
+        }
+        out
+    }
 }
 
 /// Minimal strict bencode decoder to inspect `.torrent` files locally before calling `aria2.addTorrent`.
@@ -306,7 +324,12 @@ impl<'a> BVal<'a> {
     }
 }
 
-fn parse_bencode<'a>(data: &'a [u8], pos: &mut usize, depth: usize) -> Result<BVal<'a>, String> {
+fn parse_bencode<'a>(
+    data: &'a [u8],
+    pos: &mut usize,
+    depth: usize,
+    info_span: &mut Option<(usize, usize)>,
+) -> Result<BVal<'a>, String> {
     if depth > 64 {
         return Err("bencode nesting too deep".into());
     }
@@ -320,6 +343,7 @@ fn parse_bencode<'a>(data: &'a [u8], pos: &mut usize, depth: usize) -> Result<BV
                 .ok_or_else(|| "unterminated bencode int".to_string())?;
             let text = std::str::from_utf8(&data[*pos..*pos + end])
                 .map_err(|_| "invalid bencode int bytes".to_string())?;
+            validate_bencode_int(text)?;
             let val = text
                 .parse::<i64>()
                 .map_err(|_| "invalid bencode integer".to_string())?;
@@ -330,7 +354,7 @@ fn parse_bencode<'a>(data: &'a [u8], pos: &mut usize, depth: usize) -> Result<BV
             *pos += 1;
             let mut items = Vec::new();
             while *pos < data.len() && data[*pos] != b'e' {
-                items.push(parse_bencode(data, pos, depth + 1)?);
+                items.push(parse_bencode(data, pos, depth + 1, info_span)?);
             }
             if *pos >= data.len() {
                 return Err("unterminated bencode list".into());
@@ -342,11 +366,15 @@ fn parse_bencode<'a>(data: &'a [u8], pos: &mut usize, depth: usize) -> Result<BV
             *pos += 1;
             let mut entries = Vec::new();
             while *pos < data.len() && data[*pos] != b'e' {
-                let key = match parse_bencode(data, pos, depth + 1)? {
+                let key = match parse_bencode(data, pos, depth + 1, info_span)? {
                     BVal::Bytes(k) => k,
                     _ => return Err("bencode dict key must be bytes".into()),
                 };
-                let val = parse_bencode(data, pos, depth + 1)?;
+                let val_start = *pos;
+                let val = parse_bencode(data, pos, depth + 1, info_span)?;
+                if depth == 0 && key == b"info" {
+                    *info_span = Some((val_start, *pos));
+                }
                 entries.push((key, val));
             }
             if *pos >= data.len() {
@@ -362,6 +390,9 @@ fn parse_bencode<'a>(data: &'a [u8], pos: &mut usize, depth: usize) -> Result<BV
                 .ok_or_else(|| "missing ':' in bencode byte string".to_string())?;
             let len_str = std::str::from_utf8(&data[*pos..*pos + colon])
                 .map_err(|_| "invalid bencode length".to_string())?;
+            if len_str.len() > 1 && len_str.starts_with('0') {
+                return Err("invalid bencode string length leading zero".into());
+            }
             let len = len_str
                 .parse::<usize>()
                 .map_err(|_| "invalid bencode length integer".to_string())?;
@@ -379,13 +410,110 @@ fn parse_bencode<'a>(data: &'a [u8], pos: &mut usize, depth: usize) -> Result<BV
     }
 }
 
-/// Extracts torrent display name and file list from raw `.torrent` bytes.
+/// Strict BEP 3 integer validation: rejects empty, `-0`, leading zeros, and non-ASCII digits.
+fn validate_bencode_int(text: &str) -> Result<(), String> {
+    if text.is_empty() {
+        return Err("empty bencode integer".into());
+    }
+    if text == "-0" {
+        return Err("negative zero is invalid in bencode".into());
+    }
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return Err("invalid bencode integer digits".into());
+    }
+    if digits.len() > 1 && digits.starts_with('0') {
+        return Err("leading zeros are invalid in bencode integers".into());
+    }
+    Ok(())
+}
+
+/// Pure-Rust FIPS 180-4 SHA-1 returning 40 lowercase hex chars (used solely for BEP 3 `info_hash`).
+pub fn sha1_hex(input: &[u8]) -> String {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = input.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 80];
+    for chunk in msg.chunks_exact(64) {
+        for (i, slot) in w.iter_mut().take(16).enumerate() {
+            let j = i * 4;
+            *slot = u32::from_be_bytes([chunk[j], chunk[j + 1], chunk[j + 2], chunk[j + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+    format!("{h0:08x}{h1:08x}{h2:08x}{h3:08x}{h4:08x}")
+}
+
+/// Extracts torrent display name, exact SHA-1 `info_hash`, trackers, and file list from raw `.torrent` bytes.
 pub fn parse_torrent_metadata(bytes: &[u8]) -> Result<TorrentMetadata, String> {
     let mut pos = 0;
-    let root = parse_bencode(bytes, &mut pos, 0)?;
+    let mut info_span = None;
+    let root = parse_bencode(bytes, &mut pos, 0, &mut info_span)?;
     let info = root
         .get(b"info")
         .ok_or_else(|| "invalid .torrent: missing info dictionary".to_string())?;
+    let (info_start, info_end) =
+        info_span.ok_or_else(|| "invalid .torrent: could not locate raw info span".to_string())?;
+    let info_hash = sha1_hex(&bytes[info_start..info_end]);
+
+    let mut trackers = Vec::new();
+    if let Some(a) = root.get(b"announce").and_then(BVal::as_str)
+        && !a.trim().is_empty()
+    {
+        trackers.push(a.trim().to_string());
+    }
+    if let Some(BVal::List(tiers)) = root.get(b"announce-list") {
+        for tier in tiers {
+            if let BVal::List(urls) = tier {
+                for u in urls.iter().filter_map(BVal::as_str) {
+                    let trimmed = u.trim();
+                    if !trimmed.is_empty() && !trackers.iter().any(|t| t == trimmed) {
+                        trackers.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+
     let name = info
         .get(b"name.utf-8")
         .or_else(|| info.get(b"name"))
@@ -422,7 +550,12 @@ pub fn parse_torrent_metadata(bytes: &[u8]) -> Result<TorrentMetadata, String> {
     if files.is_empty() {
         return Err("invalid .torrent: no files found".into());
     }
-    Ok(TorrentMetadata { name, files })
+    Ok(TorrentMetadata {
+        name,
+        info_hash,
+        trackers,
+        files,
+    })
 }
 
 /// Returns true when the filename looks like a streamable audio/video container.
@@ -562,6 +695,8 @@ mod tests {
         let m = parse_torrent_metadata(single).unwrap();
         assert_eq!(m.name, "movie.mkv");
         assert_eq!(m.files, vec![("movie.mkv".to_string(), 4096)]);
+        assert_eq!(m.info_hash, sha1_hex(b"d6:lengthi4096e4:name9:movie.mkve"));
+        assert!(m.magnet_uri().starts_with(&format!("magnet:?xt=urn:btih:{}", m.info_hash)));
 
         let multi = b"d4:infod5:filesld6:lengthi100e4:pathl4:sub15:a.txteed6:lengthi200e4:pathl5:b.bineee4:name4:Packee";
         let m2 = parse_torrent_metadata(multi).unwrap();
@@ -594,5 +729,19 @@ mod tests {
         t.toggle(0);
         assert_eq!(t.chosen().len(), 0);
         assert_eq!(t.visible_rows().len(), 101); // Big + 100 collapsed part folders
+    }
+
+    #[test]
+    fn sha1_matches_nist_vectors_and_rejects_bad_bencode_ints() {
+        assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        for bad in [b"i03e".as_slice(), b"i-0e", b"i-03e", b"ie"] {
+            let mut pos = 0;
+            let mut span = None;
+            assert!(parse_bencode(bad, &mut pos, 0, &mut span).is_err(), "should reject {bad:?}");
+        }
+        let mut pos = 0;
+        let mut span = None;
+        assert!(parse_bencode(b"02:ab", &mut pos, 0, &mut span).is_err());
     }
 }

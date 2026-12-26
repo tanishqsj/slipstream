@@ -7,6 +7,7 @@ pub mod animation;
 pub mod autostart;
 pub mod backdrop;
 pub mod drives;
+pub mod file_dialog;
 pub mod job;
 pub mod look_watch;
 pub mod protocol;
@@ -18,6 +19,7 @@ pub use animation::system_animations_enabled;
 pub use autostart::{is_autostart_enabled, remove_autostart, set_autostart};
 pub use backdrop::{ActiveMaterial, BackdropController, clear_lens, set_lens};
 pub use drives::{free_space_bytes, list_drives};
+pub use file_dialog::pick_torrent_file;
 pub use job::JobObject;
 pub use look_watch::LookWatcher;
 pub use protocol::{

@@ -48,7 +48,7 @@ impl TorrentCategory {
             Self::Video => "mediatype:movies",
             Self::Ebook => "mediatype:texts",
             Self::Software => "mediatype:software",
-            Self::Game => "mediatype:software AND (subject:game OR subject:games OR title:game)",
+            Self::Game => "mediatype:software AND (subject:game OR subject:games OR collection:softwarelibrary_msdos_games OR collection:consolelivingroom OR collection:internetarcade)",
         }
     }
 
@@ -145,36 +145,61 @@ fn hex_upper(n: u8) -> char {
     }
 }
 
+fn query_tokens(query: &str) -> Vec<String> {
+    query
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+        .map(|s| s.trim_matches(['-', '_']))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Builds the public Internet Archive JSON search URL filtered to items with `.torrent` archives.
+/// Uses strict `title:(w1 AND w2)` matching sorted by downloads to eliminate irrelevant OCR/readme hits.
 pub fn build_archive_org_search_url(
     query: &str,
     category: TorrentCategory,
     rows: usize,
     page: usize,
 ) -> String {
-    let trimmed = query.trim();
+    build_archive_org_search_url_mode(query, category, rows, page, false)
+}
+
+/// Fallback broadened search (`title` OR `subject`) used only when strict title search returns 0 rows.
+pub fn build_archive_org_fallback_url(
+    query: &str,
+    category: TorrentCategory,
+    rows: usize,
+    page: usize,
+) -> String {
+    build_archive_org_search_url_mode(query, category, rows, page, true)
+}
+
+fn build_archive_org_search_url_mode(
+    query: &str,
+    category: TorrentCategory,
+    rows: usize,
+    page: usize,
+    include_subject: bool,
+) -> String {
+    let tokens = query_tokens(query);
     let page = page.max(1);
-    let q = if trimmed.is_empty() {
+    let q = if tokens.is_empty() {
         format!("{} AND format:\"Archive BitTorrent\"", category.archive_org_clause())
     } else {
-        // Strip Lucene quote/paren chars so arbitrary user input never breaks the query grammar.
-        let safe: String = trimmed
-            .chars()
-            .filter(|c| !matches!(c, '"' | '(' | ')' | '{' | '}' | '[' | ']'))
-            .collect();
+        let joined = tokens.join(" AND ");
+        let matcher = if include_subject {
+            format!("(title:({joined}) OR subject:({joined}))")
+        } else {
+            format!("title:({joined})")
+        };
         format!(
-            "({}) AND {} AND format:\"Archive BitTorrent\"",
-            safe.trim(),
+            "{matcher} AND {} AND format:\"Archive BitTorrent\"",
             category.archive_org_clause()
         )
     };
-    let sort_param = if trimmed.is_empty() {
-        "&sort[]=downloads+desc"
-    } else {
-        ""
-    };
     format!(
-        "https://archive.org/advancedsearch.php?q={}{sort_param}&fl[]=identifier&fl[]=title&fl[]=mediatype&fl[]=item_size&fl[]=creator&fl[]=downloads&output=json&rows={rows}&page={page}",
+        "https://archive.org/advancedsearch.php?q={}&sort[]=downloads+desc&fl[]=identifier&fl[]=title&fl[]=mediatype&fl[]=item_size&fl[]=creator&fl[]=downloads&output=json&rows={rows}&page={page}",
         url_encode(&q)
     )
 }
@@ -478,6 +503,43 @@ pub fn sort_search_results(results: &mut [TorrentSearchResult], sort: TorrentSor
     }
 }
 
+/// Re-ranks results by title relevance to `query` (exact > prefix > phrase > all words > partial).
+pub fn rank_by_relevance(results: &mut [TorrentSearchResult], query: &str) {
+    let tokens: Vec<String> = query_tokens(query)
+        .into_iter()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    if tokens.is_empty() {
+        return;
+    }
+    let phrase = tokens.join(" ");
+    let score = |title: &str| -> i32 {
+        let lower = title.trim().to_ascii_lowercase();
+        let mut pts = 0i32;
+        if lower == phrase {
+            pts += 1000;
+        } else if lower.starts_with(&phrase) {
+            pts += 500;
+        } else if lower.contains(&phrase) {
+            pts += 300;
+        }
+        let hits = tokens
+            .iter()
+            .filter(|t| lower.contains(t.as_str()))
+            .count() as i32;
+        if hits == tokens.len() as i32 {
+            pts += 150;
+        }
+        pts += (hits * 100) / (tokens.len() as i32).max(1);
+        // Slightly prefer shorter, focused titles over giant collection dumps.
+        if lower.len() <= phrase.len() + 24 {
+            pts += 40;
+        }
+        pts
+    };
+    results.sort_by(|a, b| score(&b.title).cmp(&score(&a.title)));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,8 +548,11 @@ mod tests {
     fn builds_and_parses_archive_org_json() {
         let url = build_archive_org_search_url("ubuntu linux", TorrentCategory::Software, 40, 2);
         assert!(url.contains("archive.org/advancedsearch.php"));
+        assert!(url.contains("title%3A%28ubuntu+AND+linux%29"));
         assert!(url.contains("mediatype%3Asoftware"));
         assert!(url.contains("&page=2"));
+        let fb = build_archive_org_fallback_url("ubuntu linux", TorrentCategory::Software, 40, 1);
+        assert!(fb.contains("subject%3A%28ubuntu+AND+linux%29"));
 
         let sample = r#"{
             "response": {
@@ -576,6 +641,14 @@ mod tests {
         let added = merge_unique_results(&mut base, vec![mk("b"), mk("c")]);
         assert_eq!(added, 1);
         assert_eq!(base.len(), 3);
+        let mut ranked = vec![
+            mk("Huge random linux collection with ubuntu inside somewhere"),
+            mk("Ubuntu Linux 24.04"),
+            mk("Ubuntu Linux"),
+        ];
+        rank_by_relevance(&mut ranked, "ubuntu linux");
+        assert_eq!(ranked[0].title, "Ubuntu Linux");
+        assert_eq!(ranked[1].title, "Ubuntu Linux 24.04");
     }
 
     #[test]

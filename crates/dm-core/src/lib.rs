@@ -26,13 +26,14 @@ pub use models::{
 pub use motion::{MotionPreset, RectSpring, Spring};
 pub use ring_buffer::{SPARKLINE_SAMPLES, SpeedRingBuffer};
 pub use torrent_search::{
-    TorrentCategory, TorrentSearchResult, TorrentSort, build_archive_org_search_url,
-    build_torznab_search_url, merge_unique_results, parse_archive_org_response, parse_torznab_rss,
-    sort_search_results, url_encode,
+    TorrentCategory, TorrentSearchResult, TorrentSort, build_archive_org_fallback_url,
+    build_archive_org_search_url, build_torznab_search_url, merge_unique_results,
+    parse_archive_org_response, parse_torznab_rss, rank_by_relevance, sort_search_results,
+    url_encode,
 };
 pub use torrent_tree::{
     TorrentMark, TorrentMetadata, TorrentNode, TorrentTree, base64_encode, hd_stream_path,
-    is_streamable_media, media_content_type, parse_byte_range, parse_torrent_metadata,
+    is_streamable_media, media_content_type, parse_byte_range, parse_torrent_metadata, sha1_hex,
 };
 
 /// Returns true when `raw` points to a local `.torrent` file path.

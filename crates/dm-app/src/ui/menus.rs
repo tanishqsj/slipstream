@@ -3,8 +3,8 @@
 
 use dm_core::{AppSettings, format_speed};
 use gpui::{
-    Animation, AnimationExt, AnyElement, Entity, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    Animation, AnimationExt, AnyElement, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, StatefulInteractiveElement, Styled, div, px,
 };
 use rf_ui::IconName;
 use std::time::Duration;
@@ -112,6 +112,7 @@ pub fn render_menu_dropdown(
 
     let preset = cfg.motion_preset;
     let card = v_flex()
+        .id("menu-card")
         .absolute()
         .top(px(top_px))
         .left(px(left_px))
@@ -122,6 +123,9 @@ pub fn render_menu_dropdown(
         .border_color(p.border)
         .bg(p.card_bg)
         .shadow_md()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
         .child(panel);
     let card_el: AnyElement = if preset.is_enabled() && dm_win32::system_animations_enabled() {
         let ms = (preset.reveal_ms() * 3 / 4).max(95);
@@ -148,6 +152,8 @@ fn tasks_menu(p: &ThemePalette, state: Entity<AppState>, inputs: InputBundle) ->
     let i2 = inputs.clone();
     let s_tor = state.clone();
     let i_tor = inputs;
+    let s_upload = state.clone();
+    let s_mag = state.clone();
     let s3 = state.clone();
     let s4 = state.clone();
     let s5 = state.clone();
@@ -180,6 +186,20 @@ fn tasks_menu(p: &ThemePalette, state: Entity<AppState>, inputs: InputBundle) ->
                 cx.notify();
             });
             i_tor.focus_tor_query(window, cx);
+        }))
+        .child(menu_item("m-tor-open", "Open .torrent file…", Some(IconName::Upload), None, None, p, move |_, _, cx| {
+            s_upload.update(cx, |st, cx| {
+                st.open_menu = None;
+                st.engine.send(EngineCommand::PickTorrentFile { hwnd: st.window_hwnd });
+                cx.notify();
+            });
+        }))
+        .child(menu_item("m-tor-mag", "Paste magnet link", Some(IconName::Link), None, None, p, move |_, _, cx| {
+            let clip = crate::ui::clipboard_text(cx);
+            s_mag.update(cx, |st, cx| {
+                st.submit_pasted_magnet(clip);
+                cx.notify();
+            });
         }))
         .child(menu_divider(p))
         .child(menu_item("m-res-all", "Resume all downloads", Some(IconName::Play), None, None, p, move |_, _, cx| {

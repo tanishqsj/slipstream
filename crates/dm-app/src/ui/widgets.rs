@@ -45,6 +45,8 @@ pub fn rf_input_row(
             div()
                 .flex_1()
                 .min_w_0()
+                .occlude()
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     Input::new(input, noop_input_menu)
                         .form(p.content_bg)
@@ -65,7 +67,10 @@ pub fn rf_input_row(
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
                 .tooltip(|_, cx| tooltip::label("Paste from clipboard", cx))
-                .on_click(on_paste)
+                .on_click(move |ev, window, cx| {
+                    cx.stop_propagation();
+                    on_paste(ev, window, cx);
+                })
                 .child(Icon::new(IconName::ClipboardPaste).size(px(14.0)).text_color(p.accent)),
         )
         .child(
@@ -82,7 +87,10 @@ pub fn rf_input_row(
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
                 .tooltip(|_, cx| tooltip::label("Clear", cx))
-                .on_click(on_clear)
+                .on_click(move |ev, window, cx| {
+                    cx.stop_propagation();
+                    on_clear(ev, window, cx);
+                })
                 .child(Icon::new(IconName::X).size(px(14.0)).text_color(p.text_secondary)),
         )
         .into_any_element()
@@ -412,7 +420,10 @@ pub fn button(
         .active(move |s| s.bg(pressed))
         .text_size(px(p.px_scaled(12.0)))
         .text_color(fg)
-        .on_click(on_click)
+        .on_click(move |ev, window, cx| {
+            cx.stop_propagation();
+            on_click(ev, window, cx);
+        })
         .when(icon.is_some(), |el| {
             el.child(Icon::new(icon.unwrap()).size(px(14.0)).text_color(fg))
         })
@@ -476,7 +487,10 @@ pub fn row_icon_btn(
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .tooltip(move |_, cx| tooltip::label(tip, cx))
-        .on_click(on_click)
+        .on_click(move |ev, window, cx| {
+            cx.stop_propagation();
+            on_click(ev, window, cx);
+        })
         .child(Icon::new(icon).size(px(14.0)).text_color(fg))
 }
 
@@ -520,7 +534,10 @@ pub fn switch_row(
         .rounded(px(6.0))
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
-        .on_click(on_click)
+        .on_click(move |ev, window, cx| {
+            cx.stop_propagation();
+            on_click(ev, window, cx);
+        })
         .child(
             v_flex()
                 .flex_1()
@@ -574,7 +591,10 @@ pub fn choice_chip(
         .hover(move |s| s.bg(if selected { p.selection } else { hover }))
         .text_size(px(p.px_scaled(11.5)))
         .text_color(if selected { p.accent } else { p.text_secondary })
-        .on_click(on_click)
+        .on_click(move |ev, window, cx| {
+            cx.stop_propagation();
+            on_click(ev, window, cx);
+        })
         .child(label.into())
 }
 
@@ -601,7 +621,10 @@ pub fn menu_item(
         .hover(move |s| s.bg(hover))
         .text_size(px(p.px_scaled(12.0)))
         .text_color(p.text)
-        .on_click(on_click)
+        .on_click(move |ev, window, cx| {
+            cx.stop_propagation();
+            on_click(ev, window, cx);
+        })
         .child(
             h_flex()
                 .gap(px(8.0))
