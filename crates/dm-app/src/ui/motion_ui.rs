@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use dm_core::{MotionPreset, Spring};
 use gpui::{
-    AnyElement, DispatchPhase, ScrollDelta, ScrollEvent, ScrollHandle, Styled,
+    AnyElement, DispatchPhase, IntoElement, ScrollDelta, ScrollEvent, ScrollHandle, Styled,
     UniformListScrollHandle, canvas, point, px,
 };
 
