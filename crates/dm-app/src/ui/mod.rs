@@ -14,22 +14,23 @@ use std::time::Duration;
 use dm_bridge::BridgeCommand;
 use dm_core::{
     DownloadStatus, EngineHealth, FileCategory, QueueFilter, format_bytes, format_eta,
-    format_speed,
+    format_speed, short_source_label,
 };
 use dm_win32::{ActiveMaterial, BackdropController, TaskbarState, set_taskbar_progress};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, ClipboardItem, Context, Entity, FocusHandle, Hsla, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task,
-    Window, WindowControlArea, div, px, rgb, uniform_list,
+    AnyElement, ClipboardItem, Context, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
+    Styled, Task, Window, WindowControlArea, div, hsla, px, rgb, uniform_list, white,
 };
 
 use crate::engine::EngineCommand;
 use crate::state::{ActiveModal, AddField, AppState};
 use crate::theme::ThemePalette;
 use crate::ui::widgets::{
-    badge, button, checkbox_row, chunk_heatmap, h_flex, progress_bar, row_action, speed_sparkline,
-    text_input_box, v_flex,
+    badge, button, checkbox_row, chunk_heatmap, h_flex, key_chip, metric_col, molten_segment_bar,
+    piece_map_bar, progress_bar, row_action, searching_bar, selection_pill, skyline_chart,
+    speed_sparkline, text_input_box, v_flex,
 };
 
 fn hwnd_of(window: &Window) -> isize {
@@ -272,6 +273,24 @@ impl SlipstreamWindow {
             return;
         }
 
+        if key == "delete" && !ctrl && !alt {
+            self.state.update(cx, |st, cx| {
+                if let Some(id) = st.selected_id.clone() {
+                    let gid = st
+                        .snapshot
+                        .items
+                        .iter()
+                        .find(|i| i.id == id)
+                        .and_then(|i| i.gid.clone());
+                    st.engine.send(EngineCommand::Remove { id, gid });
+                    st.selected_id = None;
+                    cx.notify();
+                }
+            });
+            cx.stop_propagation();
+            return;
+        }
+
         if key == "escape" {
             self.state.update(cx, |st, cx| {
                 st.modal = ActiveModal::None;
@@ -508,15 +527,26 @@ impl Render for SlipstreamWindow {
                         let is_expired = item.status == DownloadStatus::LinkExpired;
                         let is_paused = item.status == DownloadStatus::Paused;
                         let is_done = item.status == DownloadStatus::Complete;
+                        let is_searching = item.status == DownloadStatus::Waiting && item.total_bytes == 0;
                         let fill = match item.status {
                             DownloadStatus::Complete => list_palette.success,
                             DownloadStatus::LinkExpired | DownloadStatus::Error => list_palette.danger,
                             DownloadStatus::Paused => list_palette.warning,
                             _ => list_palette.accent,
                         };
+                        let hot_cap: Hsla = rgb(0xFFC59A).into();
+                        let stripe_bg = if idx % 2 == 1 {
+                            Hsla {
+                                a: if list_palette.dark { 0.032 } else { 0.028 },
+                                ..list_palette.text
+                            }
+                        } else {
+                            list_palette.sidebar_bg
+                        };
                         let hover = list_palette.hover;
                         let st_click = state_for_list.clone();
                         let row_id = item.id.clone();
+                        let dbl_open_path = item.dest_path();
 
                         let st_toggle = state_for_list.clone();
                         let toggle_item = item.clone();
@@ -529,74 +559,119 @@ impl Render for SlipstreamWindow {
                         let rm_id = item.id.clone();
                         let rm_gid = item.gid.clone();
 
+                        let bar_el = if is_searching {
+                            searching_bar(fill, list_palette.divider, 6.0)
+                        } else if item.is_torrent {
+                            piece_map_bar(&item.heatmap, fill, list_palette.divider, 6.0)
+                        } else {
+                            molten_segment_bar(
+                                &item.segments,
+                                item.total_bytes,
+                                item.completed_bytes,
+                                fill,
+                                hot_cap,
+                                list_palette.divider,
+                                6.0,
+                            )
+                        };
+                        let size_text = if is_searching {
+                            String::new()
+                        } else if item.total_bytes > 0 {
+                            format!(
+                                "{} / {}",
+                                format_bytes(item.completed_bytes),
+                                format_bytes(item.total_bytes)
+                            )
+                        } else {
+                            format_bytes(item.completed_bytes)
+                        };
+                        let speed_text = if is_paused {
+                            "Paused".to_string()
+                        } else if is_done {
+                            "Done".to_string()
+                        } else if is_expired {
+                            "Expired".to_string()
+                        } else {
+                            format_speed(item.speed_bps)
+                        };
+                        let eta_text = if is_done || is_paused || is_expired {
+                            "—".to_string()
+                        } else {
+                            format_eta(item.eta_seconds())
+                        };
+
                         rows.push(
                             h_flex()
                                 .id(SharedString::from(format!("dl-{row_id}")))
+                                .relative()
                                 .w_full()
-                                .h(px(66.0))
-                                .items_stretch()
+                                .h(px(68.0))
+                                .items_center()
                                 .border_b_1()
                                 .border_color(list_palette.divider)
                                 .bg(if is_selected {
                                     list_palette.selection
                                 } else {
-                                    list_palette.sidebar_bg
+                                    stripe_bg
                                 })
                                 .hover(move |el| el.bg(hover))
                                 .cursor_pointer()
-                                .on_click(move |_, _, cx| {
+                                .when(is_selected, |el| el.child(selection_pill(list_palette.accent)))
+                                .on_click(move |ev, _, cx| {
                                     st_click.update(cx, |st, cx| {
                                         st.selected_id = Some(row_id.clone());
+                                        if is_done && ev.click_count() >= 2 {
+                                            st.engine.send(EngineCommand::OpenFile(dbl_open_path.clone()));
+                                        }
                                         cx.notify();
                                     });
                                 })
                                 .child(
-                                    div()
-                                        .w(px(3.0))
-                                        .h_full()
-                                        .bg(if is_selected {
-                                            list_palette.accent
-                                        } else {
-                                            list_palette.sidebar_bg
-                                        }),
-                                )
-                                .child(
                                     v_flex()
                                         .flex_1()
                                         .min_w_0()
-                                        .px(px(12.0))
+                                        .px(px(14.0))
                                         .py(px(8.0))
                                         .gap(px(5.0))
                                         .child(
                                             h_flex()
-                                                .justify_between()
-                                                .gap(px(8.0))
+                                                .gap(px(10.0))
                                                 .child(
                                                     div()
                                                         .flex_1()
                                                         .min_w_0()
-                                                        .overflow_hidden()
+                                                        .truncate()
                                                         .text_size(px(list_palette.px_scaled(13.0)))
+                                                        .font_weight(FontWeight::MEDIUM)
                                                         .text_color(list_palette.text)
                                                         .child(item.name.clone()),
                                                 )
+                                                .when(is_expired, |el| {
+                                                    el.child(badge(
+                                                        "Link Expired",
+                                                        list_palette.text,
+                                                        list_palette.danger.opacity(0.35),
+                                                    ))
+                                                })
+                                                .child(metric_col(122.0, size_text, list_palette.text_secondary))
+                                                .child(metric_col(
+                                                    82.0,
+                                                    speed_text,
+                                                    if is_expired {
+                                                        list_palette.danger
+                                                    } else if is_done {
+                                                        list_palette.success
+                                                    } else if is_paused {
+                                                        list_palette.text_tertiary
+                                                    } else {
+                                                        list_palette.text
+                                                    },
+                                                ))
+                                                .child(metric_col(54.0, eta_text, list_palette.text_tertiary))
                                                 .child(
                                                     h_flex()
                                                         .flex_shrink_0()
-                                                        .gap(px(6.0))
-                                                        .when(is_expired, |el| {
-                                                            el.child(badge(
-                                                                "Link Expired",
-                                                                list_palette.text,
-                                                                list_palette.danger.opacity(0.35),
-                                                            ))
-                                                        })
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(list_palette.px_scaled(12.0)))
-                                                                .text_color(list_palette.text_secondary)
-                                                                .child(format_speed(item.speed_bps)),
-                                                        )
+                                                        .gap(px(4.0))
                                                         .when(!is_done, |el| {
                                                             el.child(row_action(
                                                                 format!("r-tog-{}", toggle_item.id),
@@ -655,27 +730,39 @@ impl Render for SlipstreamWindow {
                                                             list_palette.card_bg.opacity(0.6),
                                                             list_palette.danger.opacity(0.22),
                                                             move |_, _, cx| {
-                                                                st_rm.read(cx).engine.send(EngineCommand::Remove {
-                                                                    id: rm_id.clone(),
-                                                                    gid: rm_gid.clone(),
+                                                                st_rm.update(cx, |st, cx| {
+                                                                    st.engine.send(EngineCommand::Remove {
+                                                                        id: rm_id.clone(),
+                                                                        gid: rm_gid.clone(),
+                                                                    });
+                                                                    if st.selected_id.as_deref() == Some(rm_id.as_str()) {
+                                                                        st.selected_id = None;
+                                                                    }
+                                                                    cx.notify();
                                                                 });
                                                             },
                                                         )),
                                                 ),
                                         )
-                                        .child(progress_bar(item.progress(), fill, list_palette.divider, 5.0))
+                                        .child(bar_el)
                                         .child(
                                             h_flex()
                                                 .justify_between()
                                                 .text_size(px(list_palette.px_scaled(11.0)))
                                                 .text_color(list_palette.text_tertiary)
-                                                .child(format!(
-                                                    "{} • {}/{} CN • ETA {}",
-                                                    item.dir.display(),
-                                                    item.connections,
-                                                    item.max_connections,
-                                                    format_eta(item.eta_seconds())
-                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .child(format!(
+                                                            "{} • {}/{} CN • {}",
+                                                            item.dir.display(),
+                                                            item.connections,
+                                                            item.max_connections,
+                                                            short_source_label(&item.url, 48)
+                                                        )),
+                                                )
                                                 .child(format!("{}%", (item.progress() * 100.0).round() as u32)),
                                         ),
                                 ),
@@ -711,10 +798,18 @@ impl Render for SlipstreamWindow {
                 panel = panel
                     .child(
                         div()
-                            .overflow_hidden()
+                            .truncate()
                             .text_size(px(p.px_scaled(13.5)))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text)
                             .child(item.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(p.px_scaled(11.0)))
+                            .text_color(p.text_tertiary)
+                            .child(short_source_label(&item.url, 46)),
                     )
                     .child(
                         div()
@@ -910,6 +1005,65 @@ impl Render for SlipstreamWindow {
             );
 
         let overlay = render_modal(&modal, &p, s, self.state.clone(), focus_modal);
+        let list_title = match (category_filter, queue_filter) {
+            (Some(FileCategory::Archives), _) => s.archives,
+            (Some(FileCategory::Media), _) => s.media,
+            (Some(FileCategory::Software), _) => s.software,
+            (Some(FileCategory::Other), _) => s.other,
+            (None, QueueFilter::All) => s.all_downloads,
+            (None, QueueFilter::Active) => s.active,
+            (None, QueueFilter::Paused) => s.paused,
+            (None, QueueFilter::Complete) => s.done,
+            (None, QueueFilter::Failed) => s.failed,
+        };
+        let list_header = v_flex()
+            .w_full()
+            .px(px(16.0))
+            .pt(px(12.0))
+            .pb(px(10.0))
+            .gap(px(8.0))
+            .border_b_1()
+            .border_color(p.divider)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(p.px_scaled(16.0)))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(list_title),
+                            )
+                            .child(badge(
+                                list_count.to_string(),
+                                p.text_secondary,
+                                p.card_bg.opacity(0.75),
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(10.0))
+                            .when(snapshot.aggregate_speed_bps > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(p.px_scaled(14.0)))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.accent)
+                                        .child(format_speed(snapshot.aggregate_speed_bps)),
+                                )
+                            })
+                            .child(key_chip("Ctrl+K", &p))
+                            .child(key_chip("Space", &p))
+                            .child(key_chip("Del", &p)),
+                    ),
+            )
+            .when(
+                snapshot.aggregate_speed_bps > 0 || !snapshot.global_speed_history.is_empty(),
+                |el| el.child(skyline_chart(&snapshot.global_speed_history.normalized(), &p, 32.0)),
+            );
 
         v_flex()
             .relative()
@@ -931,6 +1085,7 @@ impl Render for SlipstreamWindow {
                             .min_w_0()
                             .h_full()
                             .bg(p.content_bg)
+                            .child(list_header)
                             .child(center),
                     )
                     .children(inspector),
@@ -948,6 +1103,7 @@ fn win_button(
     p: &ThemePalette,
 ) -> impl IntoElement {
     let hover: Hsla = if is_close { rgb(0xC42B1C).into() } else { p.hover };
+    let hover_text: Hsla = if is_close { white() } else { p.text };
     div()
         .id(id)
         .w(px(36.0))
@@ -957,7 +1113,7 @@ fn win_button(
         .justify_center()
         .text_size(px(12.0))
         .text_color(p.text_secondary)
-        .hover(move |s| s.bg(hover))
+        .hover(move |s| s.bg(hover).text_color(hover_text))
         .window_control_area(area)
         .child(label)
 }
@@ -1023,12 +1179,12 @@ fn render_modal(
     }
 
     let st_scrim = state.clone();
-    let scrim_bg: Hsla = rgb(0x000000).into();
+    // Matches `rustyfiles`'s `rf-ui::tokens::dialog::VEIL`.
     let scrim = div()
         .id("modal-scrim")
         .absolute()
         .inset_0()
-        .bg(scrim_bg.opacity(0.45))
+        .bg(hsla(0.0, 0.0, 0.0, 0.35))
         .on_click(move |_, _, cx| {
             st_scrim.update(cx, |st, cx| {
                 st.modal = ActiveModal::None;

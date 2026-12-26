@@ -28,6 +28,7 @@ pub enum EngineCommand {
     SetSpeedLimit(SpeedLimit),
     UpdatePostProcess { id: String, opts: PostProcessOptions },
     OpenFolder(PathBuf),
+    OpenFile(PathBuf),
     Shutdown,
 }
 
@@ -301,6 +302,9 @@ impl EngineHandle {
                             EngineCommand::OpenFolder(path) => {
                                 open_in_explorer(path);
                             }
+                            EngineCommand::OpenFile(path) => {
+                                open_default_app(path);
+                            }
                             EngineCommand::Shutdown => {
                                 if let Some(p) = &poller {
                                     p.stop();
@@ -326,6 +330,22 @@ impl EngineHandle {
     pub fn send(&self, cmd: EngineCommand) {
         let _ = self.tx.try_send(cmd);
     }
+}
+
+fn open_default_app(path: PathBuf) {
+    std::thread::Builder::new()
+        .name("dm-open-file".into())
+        .spawn(move || {
+            #[cfg(windows)]
+            {
+                if path.exists() {
+                    let _ = std::process::Command::new("explorer.exe").arg(&path).spawn();
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = path;
+        })
+        .ok();
 }
 
 fn open_in_explorer(path: PathBuf) {

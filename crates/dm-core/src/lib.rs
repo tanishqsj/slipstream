@@ -141,6 +141,39 @@ pub fn format_eta(seconds: Option<u64>) -> String {
     }
 }
 
+/// Shortens a download URL to `host/…tail` (stripping signed query/fragment tokens),
+/// inspired by `rustyfiles`'s `downloads_view::source_tip`.
+pub fn short_source_label(source: &str, max_chars: usize) -> String {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.to_ascii_lowercase().starts_with("magnet:") {
+        return format!("magnet: {}", extract_filename(trimmed));
+    }
+    let rest = trimmed.split_once("://").map_or(trimmed, |(_, r)| r);
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let (host, path) = rest.split_once('/').map_or((rest, ""), |(h, p)| (h, p));
+    let host = host.rsplit('@').next().unwrap_or(host);
+    if path.is_empty() {
+        return host.to_string();
+    }
+    let full = format!("{host}/{path}");
+    if full.chars().count() <= max_chars {
+        return full;
+    }
+    let keep_tail = max_chars.saturating_sub(host.chars().count() + 2).max(8);
+    let tail: String = path
+        .chars()
+        .rev()
+        .take(keep_tail)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("{host}/…{tail}")
+}
+
 /// Computes whether a status string / exit code represents an expired signed CDN link.
 pub fn is_link_expired_error(error_code: Option<&str>, error_message: &str) -> bool {
     let msg = error_message.to_ascii_lowercase();
@@ -186,6 +219,21 @@ mod tests {
         assert_eq!(format_eta(Some(5520)), "1h 32m");
         assert_eq!(format_eta(Some(95)), "1m 35s");
         assert_eq!(format_eta(None), "—");
+    }
+
+    #[test]
+    fn short_source_strips_tokens_and_long_paths() {
+        assert_eq!(
+            short_source_label("https://cdn.example.com/a/b/archive.zip?sig=secret&exp=999", 60),
+            "cdn.example.com/a/b/archive.zip"
+        );
+        let long = short_source_label(
+            "https://storage.example.com/very/deep/nested/folder/structure/huge-model-weights.safetensors?token=xyz",
+            40,
+        );
+        assert!(long.starts_with("storage.example.com/…"));
+        assert!(long.ends_with("safetensors"));
+        assert!(!long.contains("token="));
     }
 
     #[test]
