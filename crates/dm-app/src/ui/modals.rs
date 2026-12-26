@@ -712,7 +712,7 @@ fn render_options(
                         });
                     })
                 })))
-                .child(switch_row("opt-sort", "Sort downloads by type", Some("Auto-route into Images, Videos, Documents, Compressed, Softwares, and Games"), cfg.sort_by_type_folders, motion, p, move |_, _, cx| {
+                .child(switch_row("opt-sort", "Sort downloads by type", Some("Auto-route into Images, Videos, Documents, Compressed, Softwares, Games, and Torrents"), cfg.sort_by_type_folders, motion, p, move |_, _, cx| {
                     st_sort.update(cx, |st, cx| {
                         st.settings.sort_by_type_folders = !st.settings.sort_by_type_folders;
                         st.persist_settings();

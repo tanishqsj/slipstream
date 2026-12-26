@@ -171,6 +171,9 @@ impl EngineHandle {
                     {
                         dm_core::ensure_download_subfolders(&active_download_dir);
                     }
+                    let active_dir_shared = Arc::new(Mutex::new(active_download_dir.clone()));
+                    let magnet_names: Arc<Mutex<std::collections::HashMap<String, String>>> =
+                        Arc::new(Mutex::new(std::collections::HashMap::new()));
                     let toasts_enabled = Arc::new(AtomicBool::new(initial_settings.toast_notifications));
 
                     let bridge_token = dm_aria2::supervisor::generate_rpc_secret();
@@ -296,6 +299,8 @@ impl EngineHandle {
                     let client_ev = client.clone();
                     let torrent_tx_ev = torrent_tx.clone();
                     let magnet_tx_ev = magnet_tx.clone();
+                    let active_dir_ev = active_dir_shared.clone();
+                    let magnet_names_ev = magnet_names.clone();
                     let rt_handle = tokio::runtime::Handle::current();
                     tokio::spawn(async move {
                         while let Some(ev) = event_rx.recv().await {
@@ -308,15 +313,29 @@ impl EngineHandle {
                                     if let Some(c) = &client_ev {
                                         let _ = c.remove_download_result(&gid).await;
                                     }
+                                    let preferred_name = magnet_names_ev
+                                        .lock()
+                                        .ok()
+                                        .and_then(|mut m| m.remove(&gid));
+                                    let dl_dir = active_dir_ev
+                                        .lock()
+                                        .ok()
+                                        .map(|d| d.clone())
+                                        .unwrap_or_else(|| data_dir_ev.clone());
                                     let tx_p = torrent_tx_ev.clone();
                                     let tx_m = magnet_tx_ev.clone();
                                     tokio::task::spawn_blocking(move || {
-                                        let res = read_saved_metadata_torrent(&meta_dir, &info_hash);
+                                        let res = read_saved_metadata_torrent(
+                                            &meta_dir,
+                                            &info_hash,
+                                            preferred_name.as_deref(),
+                                            &dl_dir,
+                                        );
                                         match res {
-                                            Ok((meta, bytes, tree)) => {
+                                            Ok((display_name, meta, bytes, tree)) => {
                                                 let magnet_uri = meta.magnet_uri();
                                                 let _ = tx_p.try_send(TorrentPreview {
-                                                    name: meta.name,
+                                                    name: display_name,
                                                     info_hash: meta.info_hash,
                                                     magnet_uri,
                                                     base64: base64_encode(&bytes),
@@ -331,6 +350,9 @@ impl EngineHandle {
                                     });
                                 }
                                 EngineEvent::MetadataFailed { gid, reason } => {
+                                    if let Ok(mut m) = magnet_names_ev.lock() {
+                                        m.remove(&gid);
+                                    }
                                     if let Some(c) = &client_ev {
                                         let _ = c.remove_download_result(&gid).await;
                                     }
@@ -408,11 +430,15 @@ impl EngineHandle {
                                 if req.user_agent.is_none() && !current_ua.trim().is_empty() {
                                     req.user_agent = Some(current_ua.clone());
                                 }
-                                let out = req
+                                let raw_out = req
                                     .filename
                                     .clone()
                                     .filter(|s| !s.trim().is_empty())
                                     .unwrap_or_else(|| extract_filename(&req.url));
+                                let out = dm_core::sanitize_filename(&raw_out);
+                                if !req.url.trim_start().to_ascii_lowercase().starts_with("magnet:") {
+                                    req.filename = Some(out.clone());
+                                }
                                 let cat = classify_category(&out);
                                 let base_dir = req.dir.clone().unwrap_or_else(|| active_download_dir.clone());
                                 let dir = dm_core::resolve_download_dir(&base_dir, &out, sort_by_type);
@@ -507,9 +533,33 @@ impl EngineHandle {
                             EngineCommand::FetchTorrentUrl { url, fallback_name } => {
                                 if url.to_ascii_lowercase().starts_with("magnet:?") {
                                     if current_pick_magnet {
-                                        let _ = cmd_tx_self.try_send(
-                                            EngineCommand::FetchMagnetMetadata { magnet: url },
-                                        );
+                                        if let Some(c) = &client {
+                                            let meta_dir = data_dir.join("metadata-cache");
+                                            match c.add_magnet_metadata(&url, &meta_dir).await {
+                                                Ok(gid) => {
+                                                    if !fallback_name.trim().is_empty()
+                                                        && let Ok(mut m) = magnet_names.lock()
+                                                    {
+                                                        m.insert(gid.clone(), fallback_name);
+                                                    }
+                                                    if let Some(p) = &poller {
+                                                        p.send_cmd(PollerCommand::TrackMetadata {
+                                                            gid: gid.clone(),
+                                                            meta_dir,
+                                                        });
+                                                    }
+                                                    let _ = magnet_tx
+                                                        .try_send(MagnetEvent::Started { gid });
+                                                }
+                                                Err(e) => {
+                                                    let _ = magnet_tx.try_send(
+                                                        MagnetEvent::Failed {
+                                                            reason: e.to_string(),
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                        }
                                     } else {
                                         let req = AddDownloadRequest {
                                             url,
@@ -524,9 +574,14 @@ impl EngineHandle {
                                     }
                                 } else {
                                     let tx = torrent_tx.clone();
+                                    let dl_dir = active_download_dir.clone();
                                     tokio::spawn(async move {
-                                        let preview =
-                                            fetch_and_parse_torrent(&url, &fallback_name).await;
+                                        let preview = fetch_and_parse_torrent(
+                                            &url,
+                                            &fallback_name,
+                                            dl_dir,
+                                        )
+                                        .await;
                                         let _ = tx.try_send(preview);
                                     });
                                 }
@@ -584,6 +639,7 @@ impl EngineHandle {
                                 sequential_queue,
                             } => {
                                 if let Some(c) = &client {
+                                    let name = dm_core::sanitize_filename(&name);
                                     let dir = dm_core::resolve_download_dir(&dir, &name, sort_by_type);
                                     // For SequentialFiles, start strictly with the first queued file.
                                     let initial_select = if piece_order == PieceOrder::SequentialFiles {
@@ -793,6 +849,9 @@ impl EngineHandle {
                             EngineCommand::ApplySettings(settings) => {
                                 save_settings_file(&config_dir, &settings);
                                 active_download_dir = settings.default_download_dir.clone();
+                                if let Ok(mut guard) = active_dir_shared.lock() {
+                                    *guard = active_download_dir.clone();
+                                }
                                 current_max_conn = settings.max_connections_per_server.clamp(1, 16);
                                 current_ua = settings.user_agent.clone();
                                 sort_by_type = settings.sort_by_type_folders;
@@ -1049,10 +1108,28 @@ async fn run_torrent_search(
     }
 }
 
+fn choose_torrent_display_name(preferred: Option<&str>, meta_name: &str) -> String {
+    let raw = preferred
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(meta_name.trim());
+    let without_ext = if raw.len() >= 8
+        && raw.is_char_boundary(raw.len() - 8)
+        && raw[raw.len() - 8..].eq_ignore_ascii_case(".torrent")
+    {
+        &raw[..raw.len() - 8]
+    } else {
+        raw
+    };
+    dm_core::sanitize_filename(without_ext)
+}
+
 fn read_saved_metadata_torrent(
     meta_dir: &Path,
     info_hash: &str,
-) -> Result<(dm_core::TorrentMetadata, Vec<u8>, TorrentTree), String> {
+    preferred_name: Option<&str>,
+    downloads_dir: &Path,
+) -> Result<(String, dm_core::TorrentMetadata, Vec<u8>, TorrentTree), String> {
     let mut candidate = if !info_hash.trim().is_empty() {
         let p = meta_dir.join(format!("{}.torrent", info_hash.trim().to_ascii_lowercase()));
         p.is_file().then_some(p)
@@ -1073,12 +1150,20 @@ fn read_saved_metadata_torrent(
     let bytes = std::fs::read(&path).map_err(|e| format!("cannot read metadata torrent: {e}"))?;
     let _ = std::fs::remove_file(&path);
     let meta = parse_torrent_metadata(&bytes)?;
+    let display_name = choose_torrent_display_name(preferred_name, &meta.name);
+    if let Err(e) = dm_core::save_torrent_file(downloads_dir, &display_name, &bytes) {
+        log::warn!("failed to save resolved .torrent file: {e}");
+    }
     let suggested: Vec<usize> = (0..meta.files.len()).collect();
     let tree = TorrentTree::new(&meta.files, &suggested);
-    Ok((meta, bytes, tree))
+    Ok((display_name, meta, bytes, tree))
 }
 
-async fn fetch_and_parse_torrent(url: &str, fallback_name: &str) -> TorrentPreview {
+async fn fetch_and_parse_torrent(
+    url: &str,
+    fallback_name: &str,
+    downloads_dir: PathBuf,
+) -> TorrentPreview {
     let http = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .user_agent("Slipstream/0.1")
@@ -1124,10 +1209,14 @@ async fn fetch_and_parse_torrent(url: &str, fallback_name: &str) -> TorrentPrevi
     };
     match parse_torrent_metadata(&bytes) {
         Ok(meta) => {
+            let display_name = choose_torrent_display_name(Some(fallback_name), &meta.name);
+            if let Err(e) = dm_core::save_torrent_file(&downloads_dir, &display_name, &bytes) {
+                log::warn!("failed to save .torrent file: {e}");
+            }
             let suggested: Vec<usize> = (0..meta.files.len()).collect();
             let magnet_uri = meta.magnet_uri();
             TorrentPreview {
-                name: meta.name,
+                name: display_name,
                 info_hash: meta.info_hash,
                 magnet_uri,
                 base64: base64_encode(&bytes),

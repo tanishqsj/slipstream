@@ -62,7 +62,7 @@ pub fn extract_filename(raw: &str) -> String {
             .find_map(|kv| kv.strip_prefix("dn="))
             .filter(|s| !s.is_empty())
         {
-            return percent_decode_lite(&dn.replace('+', " "));
+            return sanitize_filename(&percent_decode_lite(&dn.replace('+', " ")));
         }
         return "magnet-download".to_string();
     }
@@ -71,8 +71,149 @@ pub fn extract_filename(raw: &str) -> String {
         .rsplit('/')
         .find(|seg| !seg.is_empty())
         .map(percent_decode_lite)
+        .map(|s| sanitize_filename(&s))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "download".to_string())
+}
+
+/// Sanitizes a display title or URL filename so it is safe and clean on Windows filesystems.
+/// Replaces illegal characters (`:`, `<`, `>`, `"`, `/`, `\`, `|`, `?`, `*`), collapses extra
+/// whitespace, avoids reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`),
+/// and preserves the file extension when capping length.
+pub fn sanitize_filename(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() {
+            cleaned.push(' ');
+            continue;
+        }
+        match ch {
+            ':' => cleaned.push_str(" - "),
+            '<' | '>' | '"' | '/' | '\\' | '|' | '?' | '*' => cleaned.push(' '),
+            c => cleaned.push(c),
+        }
+    }
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed_raw = collapsed.trim_matches(|c| c == '.' || c == ' ');
+    let trimmed = if let Some((stem, ext)) = trimmed_raw.rsplit_once('.')
+        && !ext.is_empty()
+        && ext.chars().count() <= 12
+        && !ext.contains(' ')
+        && stem.ends_with(' ')
+    {
+        format!("{}.{}", stem.trim_end_matches([' ', '.']), ext)
+    } else {
+        trimmed_raw.to_string()
+    };
+    if trimmed.is_empty() {
+        return "download".to_string();
+    }
+
+    // Preserve extension while capping total length at 180 chars (leaves room for paths/suffixes).
+    const MAX_CHARS: usize = 180;
+    let capped = if trimmed.chars().count() > MAX_CHARS {
+        if let Some((stem, ext)) = trimmed.rsplit_once('.')
+            && !ext.is_empty()
+            && ext.chars().count() <= 12
+            && !ext.contains(' ')
+        {
+            let keep = MAX_CHARS.saturating_sub(ext.chars().count() + 1);
+            let stem_cut: String = stem.chars().take(keep).collect();
+            format!("{}.{}", stem_cut.trim_end_matches(['.', ' ']), ext)
+        } else {
+            trimmed
+                .chars()
+                .take(MAX_CHARS)
+                .collect::<String>()
+                .trim_end_matches(['.', ' '])
+                .to_string()
+        }
+    } else {
+        trimmed.to_string()
+    };
+
+    let stem_upper = capped
+        .split('.')
+        .next()
+        .unwrap_or(&capped)
+        .trim()
+        .to_ascii_uppercase();
+    let is_reserved = matches!(
+        stem_upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        format!("_{capped}")
+    } else if capped.is_empty() {
+        "download".to_string()
+    } else {
+        capped
+    }
+}
+
+/// Builds a clean, Windows-safe `<Display Name>.torrent` filename without double extensions.
+pub fn format_torrent_filename(display_name: &str) -> String {
+    let trimmed = display_name.trim();
+    let without_ext = if trimmed.len() >= 8
+        && trimmed.is_char_boundary(trimmed.len() - 8)
+        && trimmed[trimmed.len() - 8..].eq_ignore_ascii_case(".torrent")
+    {
+        &trimmed[..trimmed.len() - 8]
+    } else {
+        trimmed
+    };
+    let clean = sanitize_filename(without_ext);
+    let max_stem = 172;
+    let stem: String = if clean.chars().count() > max_stem {
+        clean
+            .chars()
+            .take(max_stem)
+            .collect::<String>()
+            .trim_end_matches(['.', ' '])
+            .to_string()
+    } else {
+        clean
+    };
+    if stem.is_empty() {
+        "download.torrent".to_string()
+    } else {
+        format!("{stem}.torrent")
+    }
+}
+
+/// Saves a downloaded or resolved `.torrent` file inside `<base_downloads_dir>\Torrents\`
+/// using the proper sanitized display filename.
+pub fn save_torrent_file(
+    base_downloads_dir: &std::path::Path,
+    display_name: &str,
+    bytes: &[u8],
+) -> std::io::Result<std::path::PathBuf> {
+    let dir = base_downloads_dir.join(TORRENTS_SUBFOLDER);
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format_torrent_filename(display_name));
+    std::fs::write(&path, bytes)?;
+    Ok(path)
 }
 
 fn percent_decode_lite(input: &str) -> String {
@@ -106,24 +247,29 @@ fn hex_nibble(b: u8) -> Option<u8> {
 /// Default subfolder inside the user's Downloads directory.
 pub const SLIPSTREAM_DOWNLOADS_FOLDER: &str = "Slipstream Downloads";
 
+/// Subfolder for saved `.torrent` files inside the Slipstream downloads folder.
+pub const TORRENTS_SUBFOLDER: &str = "Torrents";
+
 /// Category subfolders automatically created inside the Slipstream downloads folder.
-pub const CATEGORY_SUBFOLDERS: [&str; 6] = [
+pub const CATEGORY_SUBFOLDERS: [&str; 7] = [
     "Images",
     "Videos",
     "Documents",
     "Compressed",
     "Softwares",
     "Games",
+    TORRENTS_SUBFOLDER,
 ];
 
 /// Returns the target subfolder name (`Images`, `Videos`, `Documents`, `Compressed`,
-/// `Softwares`, or `Games`) for a filename, or `None` to keep it in the root folder.
+/// `Softwares`, `Games`, or `Torrents`) for a filename, or `None` to keep it in the root folder.
 pub fn subfolder_for_filename(filename: &str) -> Option<&'static str> {
     let ext = filename
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
+        "torrent" => Some(TORRENTS_SUBFOLDER),
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" | "ico" | "tif" | "tiff"
         | "avif" | "heic" | "psd" | "raw" => Some("Images"),
         "mp4" | "mkv" | "webm" | "avi" | "mov" | "wmv" | "flv" | "m4v" | "mpg" | "mpeg"
@@ -306,7 +452,14 @@ mod tests {
         assert_eq!(subfolder_for_filename("backup.tar.zst"), Some("Compressed"));
         assert_eq!(subfolder_for_filename("installer.exe"), Some("Softwares"));
         assert_eq!(subfolder_for_filename("mario.nsp"), Some("Games"));
+        assert_eq!(subfolder_for_filename("ubuntu.torrent"), Some("Torrents"));
         assert_eq!(subfolder_for_filename("weights.safetensors"), None);
+
+        assert_eq!(sanitize_filename("Dune: Book 1 / Saga?.zip"), "Dune - Book 1 Saga.zip");
+        assert_eq!(sanitize_filename("CON.zip"), "_CON.zip");
+        assert_eq!(format_torrent_filename("Dune: Books 1-6"), "Dune - Books 1-6.torrent");
+        assert_eq!(format_torrent_filename("Ubuntu 24.04.torrent"), "Ubuntu 24.04.torrent");
+        assert_eq!(format_torrent_filename("日本語.torrent"), "日本語.torrent");
     }
 
     #[test]
