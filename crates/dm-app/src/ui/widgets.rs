@@ -570,61 +570,62 @@ pub fn switch_row(
         )
 }
 
-/// Tab chip with a fluid animated center-out accent underline for tab strips.
-pub fn tab_chip(
-    id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-    selected: bool,
-    preset: MotionPreset,
-    p: &ThemePalette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let id_str: SharedString = id.into();
-    let ind_id = SharedString::from(format!("{id_str}-ind"));
-    let hover = p.hover;
-    let accent = p.accent;
+/// Renders the gliding rounded selection pill + subtle traveling bottom accent bar shared
+/// across Options, Inspector, Torrent Search, and Torrent Picker tab strips.
+pub fn gliding_pill(x_px: f32, w_px: f32, p: &ThemePalette) -> AnyElement {
     div()
-        .id(id_str)
-        .relative()
-        .px(px(10.0))
-        .py(px(5.0))
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(px(x_px))
+        .w(px(w_px.max(0.0)))
         .rounded(px(6.0))
+        .bg(p.selection)
         .border_1()
-        .border_color(if selected { p.accent.opacity(0.45) } else { p.border })
-        .bg(if selected { p.selection } else { p.content_bg })
-        .cursor_pointer()
-        .hover(move |s| s.bg(if selected { p.selection } else { hover }))
-        .text_size(px(p.px_scaled(11.5)))
-        .text_color(if selected { p.accent } else { p.text_secondary })
-        .on_click(move |ev, window, cx| {
-            cx.stop_propagation();
-            on_click(ev, window, cx);
-        })
-        .when(selected, |el| {
-            let bar = div()
+        .border_color(p.accent.opacity(0.35))
+        .child(
+            div()
                 .absolute()
                 .left(px(8.0))
                 .right(px(8.0))
                 .bottom(px(0.0))
                 .h(px(2.0))
                 .rounded_full()
-                .bg(accent);
-            if preset.is_enabled() {
-                let ms = preset.reveal_ms().max(130);
-                el.child(bar.with_animation(
-                    ind_id,
-                    Animation::new(Duration::from_millis(ms))
-                        .with_easing(move |t| preset.ease_spatial(t)),
-                    |d, t| {
-                        let inset = (10.0 * (1.0 - t.clamp(0.0, 1.0))).max(0.0);
-                        d.opacity(t.clamp(0.0, 1.0))
-                            .left(px(8.0 + inset))
-                            .right(px(8.0 + inset))
-                    },
-                ))
-            } else {
-                el.child(bar)
-            }
+                .bg(p.accent),
+        )
+        .into_any_element()
+}
+
+/// Transparent-on-active tab button layered above `gliding_pill(...)`.
+pub fn glide_tab_btn(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    left_px: f32,
+    w_px: f32,
+    selected: bool,
+    font_px: f32,
+    p: &ThemePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let hover = p.hover;
+    div()
+        .id(id.into())
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(px(left_px))
+        .w(px(w_px))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(if selected { gpui::transparent_black() } else { hover }))
+        .text_size(px(p.px_scaled(font_px)))
+        .text_color(if selected { p.accent } else { p.text_secondary })
+        .on_click(move |ev, window, cx| {
+            cx.stop_propagation();
+            on_click(ev, window, cx);
         })
         .child(label.into())
 }

@@ -20,8 +20,10 @@ use std::time::Duration;
 use crate::engine::EngineCommand;
 use crate::state::{ActiveModal, AppState, OptionsTab};
 use crate::theme::ThemePalette;
+use crate::ui::motion_ui::MotionUi;
 use crate::ui::widgets::{
-    button, choice_chip, h_flex, key_chip, rf_input_row, switch_row, tab_chip, v_flex,
+    button, choice_chip, glide_tab_btn, gliding_pill, h_flex, key_chip, rf_input_row, switch_row,
+    v_flex,
 };
 use crate::ui::{InputBundle, clipboard_text, clipboard_url};
 
@@ -43,6 +45,7 @@ pub fn render_modal(
     s: dm_core::Strings,
     state: Entity<AppState>,
     inputs: InputBundle,
+    motion_ui: &MotionUi,
     settings_snapshot: &dm_core::AppSettings,
     torrent_search: TorrentSearchSnapshot,
     linked_to_rustyfiles: bool,
@@ -117,6 +120,7 @@ pub fn render_modal(
             *piece_order,
             error.clone(),
             eff_motion,
+            motion_ui,
             p,
             state,
         ),
@@ -184,6 +188,7 @@ pub fn render_modal(
             torrent_search.error,
             torrent_search.has_torznab,
             eff_motion,
+            motion_ui,
             p,
             state,
             inputs,
@@ -191,6 +196,7 @@ pub fn render_modal(
         ActiveModal::Options { tab } => render_options(
             *tab,
             eff_motion,
+            motion_ui,
             p,
             state,
             inputs,
@@ -606,6 +612,7 @@ fn render_hot_swap(
 fn render_options(
     tab: OptionsTab,
     eff_motion: MotionPreset,
+    motion_ui: &MotionUi,
     p: &ThemePalette,
     state: Entity<AppState>,
     inputs: InputBundle,
@@ -613,25 +620,47 @@ fn render_options(
     linked: bool,
     config_dir_display: &str,
 ) -> AnyElement {
-    let tabs = [
-        (OptionsTab::General, "opt-tab-gen", "General"),
-        (OptionsTab::Connection, "opt-tab-conn", "Connection"),
-        (OptionsTab::BitTorrent, "opt-tab-bt", "BitTorrent"),
-        (OptionsTab::PostProcess, "opt-tab-post", "File Types"),
-        (OptionsTab::Interface, "opt-tab-ui", "Interface"),
-        (OptionsTab::Integration, "opt-tab-int", "Browser & rustyfiles"),
+    const OPT_TABS: [(OptionsTab, &str, &str, f32, f32); 6] = [
+        (OptionsTab::General, "opt-tab-gen", "General", 0.0, 74.0),
+        (OptionsTab::Connection, "opt-tab-conn", "Connection", 80.0, 92.0),
+        (OptionsTab::BitTorrent, "opt-tab-bt", "BitTorrent", 178.0, 84.0),
+        (OptionsTab::PostProcess, "opt-tab-post", "File Types", 268.0, 82.0),
+        (OptionsTab::Interface, "opt-tab-ui", "Interface", 356.0, 78.0),
+        (OptionsTab::Integration, "opt-tab-int", "Browser & rustyfiles", 440.0, 146.0),
     ];
+    let (tab_idx, tx, tw) = OPT_TABS
+        .iter()
+        .enumerate()
+        .find(|(_, (t, _, _, _, _))| *t == tab)
+        .map_or((0, 0.0, 74.0), |(i, (_, _, _, x, w))| (i, *x, *w));
+    let (pill_x, pill_w) = motion_ui
+        .opt_tab
+        .borrow_mut()
+        .update_target(tab_idx, tx, tw, eff_motion);
 
-    let mut tab_strip = h_flex().gap(px(6.0)).border_b_1().border_color(p.divider).pb(px(10.0));
-    for (t, id, label) in tabs {
+    let mut strip_inner = div()
+        .relative()
+        .w(px(586.0))
+        .h(px(29.0))
+        .flex_shrink_0()
+        .child(gliding_pill(pill_x, pill_w, p));
+    for (t, id, label, x, w) in OPT_TABS {
         let st_t = state.clone();
-        tab_strip = tab_strip.child(tab_chip(id, label, tab == t, eff_motion, p, move |_, _, cx| {
+        let mu = motion_ui.clone();
+        strip_inner = strip_inner.child(glide_tab_btn(id, label, x, w, tab == t, 11.5, p, move |_, _, cx| {
+            mu.reset_options_body();
             st_t.update(cx, |st, cx| {
                 st.modal = ActiveModal::Options { tab: t };
                 cx.notify();
             });
         }));
     }
+    let tab_strip = div()
+        .w_full()
+        .border_b_1()
+        .border_color(p.divider)
+        .pb(px(10.0))
+        .child(strip_inner);
 
     let body: AnyElement = match tab {
         OptionsTab::General => {
@@ -1197,13 +1226,30 @@ fn render_options(
             } else {
                 body
             };
-            v_flex()
-                .id("opt-body-scroll")
+            let opt_probe = MotionUi::probe_scroll(
+                &motion_ui.options_body,
+                &motion_ui.options_body_track,
+                eff_motion,
+                true,
+            );
+            div()
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .pr(px(4.0))
-                .child(animated_body)
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(
+                    v_flex()
+                        .id("opt-body-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&motion_ui.options_body)
+                        .pr(px(4.0))
+                        .child(animated_body),
+                )
+                .children(opt_probe)
         })
         .child(
             h_flex()

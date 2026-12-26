@@ -9,7 +9,7 @@ use dm_core::{
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px, uniform_list,
+    StatefulInteractiveElement, Styled, div, px, relative, uniform_list,
 };
 use rf_ui::{Icon, IconName};
 
@@ -17,34 +17,85 @@ use crate::engine::EngineCommand;
 use crate::state::{AppState, InspectorTab};
 use crate::theme::ThemePalette;
 use crate::ui::InputBundle;
+use crate::ui::motion_ui::MotionUi;
 use crate::ui::widgets::{
-    badge, button, h_flex, progress_bar, rf_input_row, row_icon_btn, tab_chip, v_flex,
+    badge, button, h_flex, progress_bar, rf_input_row, row_icon_btn, v_flex,
 };
 use crate::ui::clipboard_text;
 
 pub fn render_inspector_tab_strip(
     active: InspectorTab,
     preset: MotionPreset,
+    motion_ui: &MotionUi,
     p: &ThemePalette,
     state: Entity<AppState>,
 ) -> AnyElement {
-    let mut strip = h_flex().gap(px(4.0));
-    for tab in InspectorTab::ALL {
+    let slot_idx = active as usize;
+    let (pill_x_pct, pill_w_pct) =
+        motion_ui
+            .insp_tab
+            .borrow_mut()
+            .update_target(slot_idx, slot_idx as f32 * 25.0, 25.0, preset);
+    let hover = p.hover;
+    let mut strip = div()
+        .relative()
+        .w_full()
+        .h(px(28.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(p.border)
+        .bg(p.content_bg)
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(relative((pill_x_pct / 100.0).clamp(0.0, 0.75)))
+                .w(relative((pill_w_pct / 100.0).clamp(0.0, 1.0)))
+                .rounded(px(5.0))
+                .bg(p.selection)
+                .border_1()
+                .border_color(p.accent.opacity(0.35))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(6.0))
+                        .right(px(6.0))
+                        .bottom(px(0.0))
+                        .h(px(2.0))
+                        .rounded_full()
+                        .bg(p.accent),
+                ),
+        );
+    for (i, tab) in InspectorTab::ALL.into_iter().enumerate() {
         let s = state.clone();
-        strip = strip.child(tab_chip(
-            format!("insp-tab-{}", tab.label()),
-            tab.label(),
-            active == tab,
-            preset,
-            p,
-            move |_, _, cx| {
-                s.update(cx, |st, cx| {
-                    st.inspector_tab = tab;
-                    st.sync_inspect_gid();
-                    cx.notify();
-                });
-            },
-        ));
+        let selected = active == tab;
+        strip = strip.child(
+            div()
+                .id(SharedString::from(format!("insp-tab-{}", tab.label())))
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(relative(i as f32 * 0.25))
+                .w(relative(0.25))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.0))
+                .cursor_pointer()
+                .hover(move |el| el.bg(if selected { gpui::transparent_black() } else { hover }))
+                .text_size(px(p.px_scaled(11.0)))
+                .text_color(if selected { p.accent } else { p.text_secondary })
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    s.update(cx, |st, cx| {
+                        st.inspector_tab = tab;
+                        st.sync_inspect_gid();
+                        cx.notify();
+                    });
+                })
+                .child(tab.label()),
+        );
     }
     strip.into_any_element()
 }
@@ -52,6 +103,9 @@ pub fn render_inspector_tab_strip(
 pub fn render_files_tab(
     detail: Option<&InspectorDetail>,
     gid: &str,
+    preset: MotionPreset,
+    probe_enabled: bool,
+    motion_ui: &MotionUi,
     p: &ThemePalette,
     state: Entity<AppState>,
 ) -> AnyElement {
@@ -76,6 +130,14 @@ pub fn render_files_tab(
     let gid_owned = gid.to_string();
     let all_snapshot: Vec<TorrentFileEntry> = files.clone();
 
+    let scroll_handle = motion_ui.insp_files.clone();
+    let probe = MotionUi::probe_uniform(
+        &motion_ui.insp_files,
+        &motion_ui.insp_files_track,
+        preset,
+        probe_enabled,
+    );
+
     v_flex()
         .flex_1()
         .min_h_0()
@@ -87,10 +149,18 @@ pub fn render_files_tab(
                 .child(format!("{count} file(s) • Click checkbox to toggle; aria2 keeps already-allocated data.")),
         )
         .child(
-            uniform_list(
-                "insp-files-list",
-                count,
-                move |range: std::ops::Range<usize>, _window, _cx| {
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(
+                    uniform_list(
+                        "insp-files-list",
+                        count,
+                        move |range: std::ops::Range<usize>, _window, _cx| {
                     let mut rows = Vec::with_capacity(range.len());
                     for idx in range {
                         let Some(f) = files.get(idx) else {
@@ -211,13 +281,23 @@ pub fn render_files_tab(
                     rows
                 },
             )
+            .track_scroll(&scroll_handle)
             .flex_1()
             .h_full(),
+                )
+                .children(probe),
         )
         .into_any_element()
 }
 
-pub fn render_peers_tab(detail: Option<&InspectorDetail>, gid: &str, p: &ThemePalette) -> AnyElement {
+pub fn render_peers_tab(
+    detail: Option<&InspectorDetail>,
+    gid: &str,
+    preset: MotionPreset,
+    probe_enabled: bool,
+    motion_ui: &MotionUi,
+    p: &ThemePalette,
+) -> AnyElement {
     let Some(detail) = detail.filter(|d| d.gid == gid) else {
         return div()
             .text_size(px(p.px_scaled(11.5)))
@@ -236,6 +316,13 @@ pub fn render_peers_tab(detail: Option<&InspectorDetail>, gid: &str, p: &ThemePa
     let peers = detail.peers.clone();
     let count = peers.len();
     let lp = p.clone();
+    let scroll_handle = motion_ui.insp_peers.clone();
+    let probe = MotionUi::probe_uniform(
+        &motion_ui.insp_peers,
+        &motion_ui.insp_peers_track,
+        preset,
+        probe_enabled,
+    );
     v_flex()
         .flex_1()
         .min_h_0()
@@ -247,10 +334,18 @@ pub fn render_peers_tab(detail: Option<&InspectorDetail>, gid: &str, p: &ThemePa
                 .child(format!("{count} connected peer(s)")),
         )
         .child(
-            uniform_list(
-                "insp-peers-list",
-                count,
-                move |range: std::ops::Range<usize>, _window, _cx| {
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(
+                    uniform_list(
+                        "insp-peers-list",
+                        count,
+                        move |range: std::ops::Range<usize>, _window, _cx| {
                     let mut rows = Vec::with_capacity(range.len());
                     for idx in range {
                         let Some(peer) = peers.get(idx) else {
@@ -310,8 +405,11 @@ pub fn render_peers_tab(detail: Option<&InspectorDetail>, gid: &str, p: &ThemePa
                     rows
                 },
             )
+            .track_scroll(&scroll_handle)
             .flex_1()
             .h_full(),
+                )
+                .children(probe),
         )
         .into_any_element()
 }
@@ -319,6 +417,9 @@ pub fn render_peers_tab(detail: Option<&InspectorDetail>, gid: &str, p: &ThemePa
 pub fn render_trackers_tab(
     detail: Option<&InspectorDetail>,
     gid: &str,
+    preset: MotionPreset,
+    probe_enabled: bool,
+    motion_ui: &MotionUi,
     p: &ThemePalette,
     state: Entity<AppState>,
     inputs: InputBundle,
@@ -374,10 +475,25 @@ pub fn render_trackers_tab(
                 .child("No trackers or HTTP mirrors reported.")
                 .into_any_element()
         } else {
-            uniform_list(
-                "insp-trackers-list",
-                count,
-                move |range: std::ops::Range<usize>, _window, _cx| {
+            let scroll_handle = motion_ui.insp_trackers.clone();
+            let probe = MotionUi::probe_uniform(
+                &motion_ui.insp_trackers,
+                &motion_ui.insp_trackers_track,
+                preset,
+                probe_enabled,
+            );
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(
+                    uniform_list(
+                        "insp-trackers-list",
+                        count,
+                        move |range: std::ops::Range<usize>, _window, _cx| {
                     let mut rows = Vec::with_capacity(range.len());
                     for idx in range {
                         let Some(t) = trackers.get(idx) else {
@@ -414,9 +530,12 @@ pub fn render_trackers_tab(
                     rows
                 },
             )
+            .track_scroll(&scroll_handle)
             .flex_1()
-            .h_full()
-            .into_any_element()
+            .h_full(),
+                )
+                .children(probe)
+                .into_any_element()
         })
         .into_any_element()
 }

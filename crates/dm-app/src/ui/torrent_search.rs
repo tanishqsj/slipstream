@@ -15,8 +15,24 @@ use rf_ui::{Icon, IconName};
 use crate::engine::EngineCommand;
 use crate::state::{ActiveModal, AppState};
 use crate::theme::ThemePalette;
-use crate::ui::widgets::{badge, button, h_flex, rf_input_row, tab_chip, v_flex};
+use crate::ui::motion_ui::MotionUi;
+use crate::ui::widgets::{badge, button, glide_tab_btn, gliding_pill, h_flex, rf_input_row, v_flex};
 use crate::ui::{InputBundle, clipboard_text};
+
+const CAT_LAYOUT: [(TorrentCategory, f32, f32); 6] = [
+    (TorrentCategory::All, 0.0, 44.0),
+    (TorrentCategory::Audio, 50.0, 58.0),
+    (TorrentCategory::Video, 114.0, 58.0),
+    (TorrentCategory::Ebook, 178.0, 60.0),
+    (TorrentCategory::Software, 244.0, 76.0),
+    (TorrentCategory::Game, 326.0, 60.0),
+];
+
+const SORT_LAYOUT: [(TorrentSort, f32, f32); 3] = [
+    (TorrentSort::Relevance, 0.0, 80.0),
+    (TorrentSort::Size, 85.0, 54.0),
+    (TorrentSort::Seeders, 144.0, 68.0),
+];
 
 fn category_icon(cat: TorrentCategory) -> IconName {
     match cat {
@@ -40,6 +56,7 @@ pub fn render_torrent_search(
     error: Option<String>,
     has_torznab: bool,
     preset: MotionPreset,
+    motion_ui: &MotionUi,
     p: &ThemePalette,
     state: Entity<AppState>,
     inputs: InputBundle,
@@ -54,18 +71,36 @@ pub fn render_torrent_search(
     let st_mag = state.clone();
     let st_close = state.clone();
 
-    let mut cat_strip = h_flex().gap(px(6.0));
-    for cat in TorrentCategory::ALL_TABS {
+    let (cat_idx, cat_x, cat_w) = CAT_LAYOUT
+        .iter()
+        .enumerate()
+        .find(|(_, (c, _, _))| *c == category)
+        .map_or((0, 0.0, 44.0), |(i, (_, x, w))| (i, *x, *w));
+    let (cp_x, cp_w) = motion_ui
+        .ts_cat
+        .borrow_mut()
+        .update_target(cat_idx, cat_x, cat_w, preset);
+    let mut cat_strip = div()
+        .relative()
+        .w(px(386.0))
+        .h(px(28.0))
+        .flex_shrink_0()
+        .child(gliding_pill(cp_x, cp_w, p));
+    for (cat, x, w) in CAT_LAYOUT {
         let st_cat = state.clone();
         let i_cat = inputs.tor_query.clone();
-        cat_strip = cat_strip.child(tab_chip(
+        let mu = motion_ui.clone();
+        cat_strip = cat_strip.child(glide_tab_btn(
             format!("ts-cat-{}", cat.label()),
             cat.label(),
+            x,
+            w,
             category == cat,
-            preset,
+            11.5,
             p,
             move |_, _, cx| {
                 let q = i_cat.read(cx).value().to_string();
+                mu.reset_torrent_search_scroll();
                 st_cat.update(cx, |st, cx| {
                     st.tor_category = cat;
                     st.trigger_torrent_search(q);
@@ -75,16 +110,34 @@ pub fn render_torrent_search(
         ));
     }
 
-    let mut sort_strip = h_flex().gap(px(5.0));
-    for s_mode in TorrentSort::ALL {
+    let (sort_idx, sort_x, sort_w) = SORT_LAYOUT
+        .iter()
+        .enumerate()
+        .find(|(_, (s, _, _))| *s == sort)
+        .map_or((0, 0.0, 80.0), |(i, (_, x, w))| (i, *x, *w));
+    let (sp_x, sp_w) = motion_ui
+        .ts_sort
+        .borrow_mut()
+        .update_target(sort_idx, sort_x, sort_w, preset);
+    let mut sort_strip = div()
+        .relative()
+        .w(px(212.0))
+        .h(px(28.0))
+        .flex_shrink_0()
+        .child(gliding_pill(sp_x, sp_w, p));
+    for (s_mode, x, w) in SORT_LAYOUT {
         let st_s = state.clone();
-        sort_strip = sort_strip.child(tab_chip(
+        let mu = motion_ui.clone();
+        sort_strip = sort_strip.child(glide_tab_btn(
             format!("ts-sort-{}", s_mode.label()),
             s_mode.label(),
+            x,
+            w,
             sort == s_mode,
-            preset,
+            11.5,
             p,
             move |_, _, cx| {
+                mu.reset_torrent_search_scroll();
                 st_s.update(cx, |st, cx| {
                     st.set_torrent_sort(s_mode);
                     cx.notify();
@@ -129,10 +182,25 @@ pub fn render_torrent_search(
         let count = results.len();
         let lp = p.clone();
         let st_list = state.clone();
-        uniform_list(
-            "torrent-search-list",
-            count,
-            move |range: std::ops::Range<usize>, _window, _cx| {
+        let scroll_handle = motion_ui.torrent_search.clone();
+        let probe = MotionUi::probe_uniform(
+            &motion_ui.torrent_search,
+            &motion_ui.torrent_search_track,
+            preset,
+            true,
+        );
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(
+                uniform_list(
+                    "torrent-search-list",
+                    count,
+                    move |range: std::ops::Range<usize>, _window, _cx| {
                 let mut rows = Vec::with_capacity(range.len());
                 for idx in range {
                     let Some(item) = results.get(idx) else {
@@ -232,9 +300,12 @@ pub fn render_torrent_search(
                 rows
             },
         )
+        .track_scroll(&scroll_handle)
         .flex_1()
-        .h_full()
-        .into_any_element()
+        .h_full(),
+            )
+            .children(probe)
+            .into_any_element()
     };
 
     v_flex()

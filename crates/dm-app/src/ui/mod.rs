@@ -5,6 +5,7 @@
 pub mod inspector_tabs;
 pub mod menus;
 pub mod modals;
+pub mod motion_ui;
 pub mod torrent_search;
 pub mod torrent_tree;
 pub mod widgets;
@@ -38,6 +39,7 @@ use crate::ui::menus::{
     menu_button_rect, render_menu_bar, render_menu_dropdown, render_row_context_menu,
 };
 use crate::ui::modals::{TorrentSearchSnapshot, render_modal};
+use crate::ui::motion_ui::MotionUi;
 use crate::ui::widgets::{
     badge, button, chunk_heatmap, glass_lens_probe, h_flex, key_chip, metric_col,
     molten_segment_bar, piece_map_bar, progress_bar, row_icon_btn, searching_bar, selection_pill,
@@ -140,6 +142,9 @@ pub struct SlipstreamWindow {
     active_material: ActiveMaterial,
     applied_look_key: String,
     inspector_spring: Spring,
+    motion_ui: MotionUi,
+    last_modal_kind: u8,
+    last_queue_key: usize,
     menu_pill_x_spring: Spring,
     menu_pill_w_spring: Spring,
     menu_drop_x_spring: Spring,
@@ -436,6 +441,9 @@ impl SlipstreamWindow {
             active_material,
             applied_look_key,
             inspector_spring: Spring::at(init_insp_w, init_motion),
+            motion_ui: MotionUi::new(init_motion),
+            last_modal_kind: 0,
+            last_queue_key: 0,
             menu_pill_x_spring: Spring::at(6.0, init_motion),
             menu_pill_w_spring: Spring::at(54.0, init_motion),
             menu_drop_x_spring: Spring::at(6.0, init_motion),
@@ -680,6 +688,30 @@ impl Render for SlipstreamWindow {
         };
         let from_other_menu = self.menu_switched;
         self.last_open_menu = open_menu;
+
+        let cur_modal_kind: u8 = match modal {
+            ActiveModal::None => 0,
+            ActiveModal::Options { .. } => 1,
+            ActiveModal::TorrentSearch => 2,
+            ActiveModal::TorrentPicker { .. } => 3,
+            _ => 4,
+        };
+        if self.last_modal_kind != cur_modal_kind {
+            if cur_modal_kind == 0 || self.last_modal_kind == 1 || self.last_modal_kind == 2 || self.last_modal_kind == 3 {
+                self.motion_ui.reset_modal_tabs();
+            }
+            self.last_modal_kind = cur_modal_kind;
+        }
+        let filter_anim_key =
+            (queue_filter as usize) * 8 + category_filter.map_or(0, |c| c as usize + 1);
+        if self.last_queue_key != filter_anim_key {
+            self.motion_ui.reset_main_list_scroll();
+            self.last_queue_key = filter_anim_key;
+        }
+        if self.motion_ui.step_all(dt) {
+            window.request_animation_frame();
+        }
+        let bg_probe_enabled = cur_modal_kind == 0 && open_menu.is_none();
         if !glass_on {
             dm_win32::clear_lens(hwnd, SLOT_SIDEBAR_LENS, false);
             dm_win32::clear_lens(hwnd, SLOT_ROW_LENS, false);
@@ -1088,6 +1120,13 @@ impl Render for SlipstreamWindow {
                 .when(cfg.col_eta, |el| el.child(metric_col(54.0, "ETA", p.text_tertiary)))
                 .child(div().w(px(86.0)).flex_shrink_0().text_right().child("Actions"));
             let items_vec = filtered;
+            let main_scroll_handle = self.motion_ui.main_list.clone();
+            let main_probe = MotionUi::probe_uniform(
+                &self.motion_ui.main_list,
+                &self.motion_ui.main_track,
+                eff_motion,
+                bg_probe_enabled,
+            );
             let list_el = uniform_list(
                 "download-list",
                 list_count,
@@ -1388,14 +1427,26 @@ impl Render for SlipstreamWindow {
                     rows
                 },
             )
+            .track_scroll(&main_scroll_handle)
             .flex_1()
             .h_full();
             v_flex()
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .child(col_header)
-                .child(list_el)
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .child(list_el)
+                        .children(main_probe),
+                )
                 .into_any_element()
         };
 
@@ -1448,22 +1499,33 @@ impl Render for SlipstreamWindow {
 
                 panel = panel
                     .child(div().truncate().text_size(px(p.px_scaled(13.5))).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(item.name.clone()))
-                    .child(render_inspector_tab_strip(inspector_tab, eff_motion, &p, self.state.clone()));
+                    .child(render_inspector_tab_strip(inspector_tab, eff_motion, &self.motion_ui, &p, self.state.clone()));
 
                 let insp_content: AnyElement = if inspector_tab != InspectorTab::Overview && !sel_gid.is_empty() {
                     match inspector_tab {
                         InspectorTab::Files => render_files_tab(
                             detail_snap.as_ref(),
                             &sel_gid,
+                            eff_motion,
+                            bg_probe_enabled,
+                            &self.motion_ui,
                             &p,
                             self.state.clone(),
                         ),
-                        InspectorTab::Peers => {
-                            render_peers_tab(detail_snap.as_ref(), &sel_gid, &p)
-                        }
+                        InspectorTab::Peers => render_peers_tab(
+                            detail_snap.as_ref(),
+                            &sel_gid,
+                            eff_motion,
+                            bg_probe_enabled,
+                            &self.motion_ui,
+                            &p,
+                        ),
                         InspectorTab::Trackers => render_trackers_tab(
                             detail_snap.as_ref(),
                             &sel_gid,
+                            eff_motion,
+                            bg_probe_enabled,
+                            &self.motion_ui,
                             &p,
                             self.state.clone(),
                             self.inputs.clone(),
@@ -1478,6 +1540,7 @@ impl Render for SlipstreamWindow {
                     .w_full()
                     .gap(px(10.0))
                     .overflow_y_scroll()
+                    .track_scroll(&self.motion_ui.insp_overview)
                     .pr(px(2.0))
                     .child(div().truncate().text_size(px(p.px_scaled(11.0))).text_color(p.text_tertiary).child(short_source_label(&item.url, 46)))
                     .child(div().text_size(px(p.px_scaled(11.5))).text_color(p.text_secondary).child(format!("{} / {} • {} CN", format_bytes(item.completed_bytes), format_bytes(item.total_bytes), item.max_connections)))
@@ -1606,6 +1669,16 @@ impl Render for SlipstreamWindow {
                     )
                     .into_any_element()
                 };
+                let insp_ov_probe = (inspector_tab == InspectorTab::Overview || sel_gid.is_empty())
+                    .then(|| {
+                        MotionUi::probe_scroll(
+                            &self.motion_ui.insp_overview,
+                            &self.motion_ui.insp_overview_track,
+                            eff_motion,
+                            bg_probe_enabled,
+                        )
+                    })
+                    .flatten();
                 let insp_wrapped: AnyElement = if anim_on {
                     let ms = eff_motion.reveal_ms().max(145);
                     v_flex()
@@ -1614,6 +1687,7 @@ impl Render for SlipstreamWindow {
                         .min_h_0()
                         .w_full()
                         .child(insp_content)
+                        .children(insp_ov_probe)
                         .with_animation(
                             ("insp-tab-body", inspector_tab as usize),
                             Animation::new(Duration::from_millis(ms))
@@ -1625,7 +1699,14 @@ impl Render for SlipstreamWindow {
                         )
                         .into_any_element()
                 } else {
-                    insp_content
+                    v_flex()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(insp_content)
+                        .children(insp_ov_probe)
+                        .into_any_element()
                 };
                 panel = panel.child(insp_wrapped);
             } else {
@@ -1745,8 +1826,6 @@ impl Render for SlipstreamWindow {
                 el.child(skyline_chart(&snapshot.global_speed_history.normalized(), &p, 32.0))
             });
 
-        let filter_anim_key =
-            (queue_filter as usize) * 8 + category_filter.map_or(0, |c| c as usize + 1);
         let center_view: AnyElement = if anim_on {
             let ms = eff_motion.reveal_ms().max(140);
             v_flex()
@@ -1794,11 +1873,15 @@ impl Render for SlipstreamWindow {
             s,
             self.state.clone(),
             self.inputs.clone(),
+            &self.motion_ui,
             &cfg,
             tor_snapshot,
             linked,
             &config_dir_display,
         );
+        if self.motion_ui.needs_frame() {
+            window.request_animation_frame();
+        }
 
         v_flex()
             .relative()

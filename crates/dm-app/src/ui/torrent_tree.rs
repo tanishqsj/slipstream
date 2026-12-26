@@ -12,7 +12,14 @@ use rf_ui::{Icon, IconName};
 use crate::engine::EngineCommand;
 use crate::state::{ActiveModal, AppState};
 use crate::theme::ThemePalette;
-use crate::ui::widgets::{badge, button, choice_chip, h_flex, tab_chip, v_flex};
+use crate::ui::motion_ui::MotionUi;
+use crate::ui::widgets::{badge, button, choice_chip, glide_tab_btn, gliding_pill, h_flex, v_flex};
+
+const ORDER_LAYOUT: [(PieceOrder, f32, f32); 3] = [
+    (PieceOrder::SwarmRandom, 0.0, 122.0),
+    (PieceOrder::SequentialPreview, 128.0, 134.0),
+    (PieceOrder::SequentialFiles, 268.0, 118.0),
+];
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_torrent_picker(
@@ -25,6 +32,7 @@ pub fn render_torrent_picker(
     piece_order: PieceOrder,
     error: Option<String>,
     preset: MotionPreset,
+    motion_ui: &MotionUi,
     p: &ThemePalette,
     state: Entity<AppState>,
 ) -> AnyElement {
@@ -42,6 +50,13 @@ pub fn render_torrent_picker(
     let st_dl = state.clone();
 
     let lp = p.clone();
+    let scroll_handle = motion_ui.torrent_tree.clone();
+    let tt_probe = MotionUi::probe_uniform(
+        &motion_ui.torrent_tree,
+        &motion_ui.torrent_tree_track,
+        preset,
+        true,
+    );
     let list_el = uniform_list(
         "torrent-tree-list",
         row_count,
@@ -166,6 +181,7 @@ pub fn render_torrent_picker(
             rows
         },
     )
+    .track_scroll(&scroll_handle)
     .flex_1()
     .h_full();
 
@@ -272,46 +288,66 @@ pub fn render_torrent_picker(
                         .child(summary),
                 ),
         )
-        .child(
+        .child({
+            let (po_idx, po_x, po_w) = ORDER_LAYOUT
+                .iter()
+                .enumerate()
+                .find(|(_, (m, _, _))| *m == piece_order)
+                .map_or((0, 0.0, 122.0), |(i, (_, x, w))| (i, *x, *w));
+            let (px_pos, pw_pos) = motion_ui
+                .tt_order
+                .borrow_mut()
+                .update_target(po_idx, po_x, po_w, preset);
+            let mut strip = div()
+                .relative()
+                .w(px(386.0))
+                .h(px(28.0))
+                .flex_shrink_0()
+                .child(gliding_pill(px_pos, pw_pos, p));
+            for (mode, x, w) in ORDER_LAYOUT {
+                let s = state.clone();
+                strip = strip.child(glide_tab_btn(
+                    format!("tt-po-{}", mode.label()),
+                    mode.label(),
+                    x,
+                    w,
+                    piece_order == mode,
+                    11.5,
+                    p,
+                    move |_, _, cx| {
+                        s.update(cx, |st, cx| {
+                            if let ActiveModal::TorrentPicker { piece_order, .. } = &mut st.modal {
+                                *piece_order = mode;
+                            }
+                            cx.notify();
+                        });
+                    },
+                ));
+            }
             h_flex()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .child(
                     div()
                         .text_size(px(p.px_scaled(11.0)))
                         .text_color(p.text_tertiary)
                         .child("Piece order:"),
                 )
-                .children(PieceOrder::ALL.into_iter().map(|mode| {
-                    let s = state.clone();
-                    tab_chip(
-                        format!("tt-po-{}", mode.label()),
-                        mode.label(),
-                        piece_order == mode,
-                        preset,
-                        p,
-                        move |_, _, cx| {
-                            s.update(cx, |st, cx| {
-                                if let ActiveModal::TorrentPicker { piece_order, .. } =
-                                    &mut st.modal
-                                {
-                                    *piece_order = mode;
-                                }
-                                cx.notify();
-                            });
-                        },
-                    )
-                })),
-        )
+                .child(strip)
+        })
         .child(
             div()
+                .relative()
                 .flex_1()
                 .min_h_0()
+                .flex()
+                .flex_col()
                 .p(px(6.0))
                 .rounded(px(8.0))
                 .border_1()
                 .border_color(p.border)
                 .bg(p.content_bg)
-                .child(list_el),
+                .child(list_el)
+                .children(tt_probe),
         )
         .when(error.is_some(), |el| {
             el.child(
