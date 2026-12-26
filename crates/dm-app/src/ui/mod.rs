@@ -19,22 +19,24 @@ use dm_core::{
 use dm_win32::{ActiveMaterial, BackdropController, TaskbarState, set_taskbar_progress};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Task, Window, div, px, rgb, uniform_list,
+    Animation, AnimationExt, AnyElement, AppContext, Context, Entity, FocusHandle, Focusable,
+    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Task, Window, div, px, rgb, uniform_list,
 };
 use rf_ui::input::{InputEvent, InputState};
 use rf_ui::title_bar::{Labels as TitleLabels, Surface as TitleSurface, TitleBar};
 use rf_ui::{Icon, IconName};
 
 use crate::engine::EngineCommand;
-use crate::state::{ActiveModal, AppState, InspectorTab, MagnetEvent, OptionsTab};
+use crate::state::{ActiveModal, AppState, InspectorTab, MagnetEvent, MenuId, OptionsTab};
 use crate::theme::ThemePalette;
 use crate::ui::inspector_tabs::{
     render_files_tab, render_inspector_tab_strip, render_peers_tab, render_trackers_tab,
 };
-use crate::ui::menus::{render_menu_bar, render_menu_dropdown, render_row_context_menu};
+use crate::ui::menus::{
+    menu_button_rect, render_menu_bar, render_menu_dropdown, render_row_context_menu,
+};
 use crate::ui::modals::{TorrentSearchSnapshot, render_modal};
 use crate::ui::widgets::{
     badge, button, chunk_heatmap, glass_lens_probe, h_flex, key_chip, metric_col,
@@ -138,6 +140,11 @@ pub struct SlipstreamWindow {
     active_material: ActiveMaterial,
     applied_look_key: String,
     inspector_spring: Spring,
+    menu_pill_x_spring: Spring,
+    menu_pill_w_spring: Spring,
+    menu_drop_x_spring: Spring,
+    last_open_menu: Option<MenuId>,
+    menu_switched: bool,
     resizing_inspector: bool,
     drag_start_x: f32,
     drag_start_w: f32,
@@ -429,6 +436,11 @@ impl SlipstreamWindow {
             active_material,
             applied_look_key,
             inspector_spring: Spring::at(init_insp_w, init_motion),
+            menu_pill_x_spring: Spring::at(6.0, init_motion),
+            menu_pill_w_spring: Spring::at(54.0, init_motion),
+            menu_drop_x_spring: Spring::at(6.0, init_motion),
+            last_open_menu: None,
+            menu_switched: false,
             resizing_inspector: false,
             drag_start_x: 0.0,
             drag_start_w: init_insp_pref,
@@ -632,6 +644,42 @@ impl Render for SlipstreamWindow {
         if !self.inspector_spring.settled() {
             window.request_animation_frame();
         }
+        let vp = window.viewport_size();
+        let max_drop_x = (f32::from(vp.width) - 260.0).max(6.0);
+        let (menu_pill_x, menu_pill_w, menu_drop_x) = if let Some(mid) = open_menu {
+            let (mx, mw) = menu_button_rect(mid);
+            let target_dx = mx.clamp(6.0, max_drop_x);
+            if self.last_open_menu.is_none() {
+                self.menu_switched = false;
+                self.menu_pill_x_spring.snap(mx);
+                self.menu_pill_w_spring.snap(mw);
+                self.menu_drop_x_spring.snap(target_dx);
+            } else if self.last_open_menu != Some(mid) {
+                self.menu_switched = true;
+                self.menu_pill_x_spring.set_target(mx, eff_motion);
+                self.menu_pill_w_spring.set_target(mw, eff_motion);
+                self.menu_drop_x_spring.set_target(target_dx, eff_motion);
+            }
+            self.menu_pill_x_spring.step(dt);
+            self.menu_pill_w_spring.step(dt);
+            self.menu_drop_x_spring.step(dt);
+            if !self.menu_pill_x_spring.settled()
+                || !self.menu_pill_w_spring.settled()
+                || !self.menu_drop_x_spring.settled()
+            {
+                window.request_animation_frame();
+            }
+            (
+                self.menu_pill_x_spring.pos,
+                self.menu_pill_w_spring.pos,
+                self.menu_drop_x_spring.pos.clamp(6.0, max_drop_x),
+            )
+        } else {
+            self.menu_switched = false;
+            (0.0, 0.0, 6.0)
+        };
+        let from_other_menu = self.menu_switched;
+        self.last_open_menu = open_menu;
         if !glass_on {
             dm_win32::clear_lens(hwnd, SLOT_SIDEBAR_LENS, false);
             dm_win32::clear_lens(hwnd, SLOT_ROW_LENS, false);
@@ -674,10 +722,10 @@ impl Render for SlipstreamWindow {
             content: title_content.into_any_element(),
         };
 
-        // 2. Classic IDM Menu Bar (toggleable via Options → Interface).
-        let menu_bar = cfg
-            .show_menu_bar
-            .then(|| render_menu_bar(open_menu, &p, self.state.clone()));
+        // 2. Classic IDM Menu Bar with fluid sliding active pill (toggleable via Options → Interface).
+        let menu_bar = cfg.show_menu_bar.then(|| {
+            render_menu_bar(open_menu, menu_pill_x, menu_pill_w, &p, self.state.clone())
+        });
 
         // 3. Classic IDM Lucide Icon Toolbar (toggleable via View / Options → Interface).
         let toolbar = cfg.show_toolbar.then(|| {
@@ -1400,10 +1448,10 @@ impl Render for SlipstreamWindow {
 
                 panel = panel
                     .child(div().truncate().text_size(px(p.px_scaled(13.5))).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(item.name.clone()))
-                    .child(render_inspector_tab_strip(inspector_tab, &p, self.state.clone()));
+                    .child(render_inspector_tab_strip(inspector_tab, eff_motion, &p, self.state.clone()));
 
-                if inspector_tab != InspectorTab::Overview && !sel_gid.is_empty() {
-                    let tab_body = match inspector_tab {
+                let insp_content: AnyElement = if inspector_tab != InspectorTab::Overview && !sel_gid.is_empty() {
+                    match inspector_tab {
                         InspectorTab::Files => render_files_tab(
                             detail_snap.as_ref(),
                             &sel_gid,
@@ -1421,10 +1469,16 @@ impl Render for SlipstreamWindow {
                             self.inputs.clone(),
                         ),
                         InspectorTab::Overview => unreachable!(),
-                    };
-                    panel = panel.child(tab_body);
+                    }
                 } else {
-                    panel = panel
+                    v_flex()
+                    .id("insp-overview-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .gap(px(10.0))
+                    .overflow_y_scroll()
+                    .pr(px(2.0))
                     .child(div().truncate().text_size(px(p.px_scaled(11.0))).text_color(p.text_tertiary).child(short_source_label(&item.url, 46)))
                     .child(div().text_size(px(p.px_scaled(11.5))).text_color(p.text_secondary).child(format!("{} / {} • {} CN", format_bytes(item.completed_bytes), format_bytes(item.total_bytes), item.max_connections)))
                     .when(item.is_torrent && item.gid.is_some(), |el| {
@@ -1549,8 +1603,31 @@ impl Render for SlipstreamWindow {
                                     cx.notify();
                                 });
                             }))),
-                    );
-                }
+                    )
+                    .into_any_element()
+                };
+                let insp_wrapped: AnyElement = if anim_on {
+                    let ms = eff_motion.reveal_ms().max(145);
+                    v_flex()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(insp_content)
+                        .with_animation(
+                            ("insp-tab-body", inspector_tab as usize),
+                            Animation::new(Duration::from_millis(ms))
+                                .with_easing(move |t| eff_motion.ease_spatial(t)),
+                            |el, t| {
+                                el.opacity(0.45 + 0.55 * t.clamp(0.0, 1.0))
+                                    .top(px(6.0 * (1.0 - t)))
+                            },
+                        )
+                        .into_any_element()
+                } else {
+                    insp_content
+                };
+                panel = panel.child(insp_wrapped);
             } else {
                 panel = panel.child(div().text_size(px(p.px_scaled(12.0))).text_color(p.text_tertiary).child("Select a download to inspect live chunks and speed."));
             }
@@ -1668,17 +1745,42 @@ impl Render for SlipstreamWindow {
                 el.child(skyline_chart(&snapshot.global_speed_history.normalized(), &p, 32.0))
             });
 
+        let filter_anim_key =
+            (queue_filter as usize) * 8 + category_filter.map_or(0, |c| c as usize + 1);
+        let center_view: AnyElement = if anim_on {
+            let ms = eff_motion.reveal_ms().max(140);
+            v_flex()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(center)
+                .with_animation(
+                    ("queue-view", filter_anim_key),
+                    Animation::new(Duration::from_millis(ms))
+                        .with_easing(move |t| eff_motion.ease_spatial(t)),
+                    |el, t| {
+                        el.opacity(0.50 + 0.50 * t.clamp(0.0, 1.0))
+                            .top(px(5.0 * (1.0 - t)))
+                    },
+                )
+                .into_any_element()
+        } else {
+            center
+        };
+
         let menu_top = 38.0 + if cfg.show_menu_bar { 28.0 } else { 0.0 };
         let menu_overlay = render_menu_dropdown(
             open_menu,
             menu_top,
+            menu_drop_x,
+            from_other_menu,
             &p,
             self.state.clone(),
             self.inputs.clone(),
             &cfg,
             inspector_open,
         );
-        let vp = window.viewport_size();
         let row_menu_clamped = row_menu.map(|(id, x, y)| {
             let max_x = (f32::from(vp.width) - 226.0).max(8.0);
             let max_y = (f32::from(vp.height) - 250.0).max(40.0);
@@ -1739,7 +1841,7 @@ impl Render for SlipstreamWindow {
                     .min_h_0()
                     .items_stretch()
                     .children(sidebar)
-                    .child(v_flex().flex_1().min_w_0().h_full().bg(p.content_bg).child(list_header).child(center))
+                    .child(v_flex().flex_1().min_w_0().h_full().bg(p.content_bg).child(list_header).child(center_view))
                     .children(insp_divider)
                     .children(inspector),
             )

@@ -2,17 +2,20 @@
 //! `Ebook`, `Software`, `Game`), sort chips (`Relevance`, `Size`, `Seeders`), and virtualized
 //! `uniform_list` results backed by Internet Archive (built-in) + optional user Torznab indexers.
 
-use dm_core::{TorrentCategory, TorrentSearchResult, TorrentSort, format_bytes};
+use std::time::Duration;
+
+use dm_core::{MotionPreset, TorrentCategory, TorrentSearchResult, TorrentSort, format_bytes};
 use gpui::{
-    AnyElement, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px, relative, uniform_list,
+    Animation, AnimationExt, AnyElement, Entity, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
+    relative, uniform_list,
 };
 use rf_ui::{Icon, IconName};
 
 use crate::engine::EngineCommand;
 use crate::state::{ActiveModal, AppState};
 use crate::theme::ThemePalette;
-use crate::ui::widgets::{badge, button, choice_chip, h_flex, rf_input_row, v_flex};
+use crate::ui::widgets::{badge, button, h_flex, rf_input_row, tab_chip, v_flex};
 use crate::ui::{InputBundle, clipboard_text};
 
 fn category_icon(cat: TorrentCategory) -> IconName {
@@ -36,6 +39,7 @@ pub fn render_torrent_search(
     has_more: bool,
     error: Option<String>,
     has_torznab: bool,
+    preset: MotionPreset,
     p: &ThemePalette,
     state: Entity<AppState>,
     inputs: InputBundle,
@@ -54,10 +58,11 @@ pub fn render_torrent_search(
     for cat in TorrentCategory::ALL_TABS {
         let st_cat = state.clone();
         let i_cat = inputs.tor_query.clone();
-        cat_strip = cat_strip.child(choice_chip(
+        cat_strip = cat_strip.child(tab_chip(
             format!("ts-cat-{}", cat.label()),
             cat.label(),
             category == cat,
+            preset,
             p,
             move |_, _, cx| {
                 let q = i_cat.read(cx).value().to_string();
@@ -73,10 +78,11 @@ pub fn render_torrent_search(
     let mut sort_strip = h_flex().gap(px(5.0));
     for s_mode in TorrentSort::ALL {
         let st_s = state.clone();
-        sort_strip = sort_strip.child(choice_chip(
+        sort_strip = sort_strip.child(tab_chip(
             format!("ts-sort-{}", s_mode.label()),
             s_mode.label(),
             sort == s_mode,
+            preset,
             p,
             move |_, _, cx| {
                 st_s.update(cx, |st, cx| {
@@ -348,8 +354,9 @@ pub fn render_torrent_search(
                 .child(cat_strip)
                 .child(sort_strip),
         )
-        .child(
-            div()
+        .child({
+            let body_box = div()
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .rounded(px(8.0))
@@ -359,8 +366,21 @@ pub fn render_torrent_search(
                 .overflow_hidden()
                 .flex()
                 .flex_col()
-                .child(body),
-        )
+                .child(body);
+            if preset.is_enabled() {
+                let ms = preset.reveal_ms().max(150);
+                body_box
+                    .with_animation(
+                        ("ts-body-fade", (category as usize) * 8 + (sort as usize)),
+                        Animation::new(Duration::from_millis(ms))
+                            .with_easing(move |t| preset.ease_spatial(t)),
+                        |el, t| el.opacity(0.45 + 0.55 * t.clamp(0.0, 1.0)).top(px(5.0 * (1.0 - t))),
+                    )
+                    .into_any_element()
+            } else {
+                body_box.into_any_element()
+            }
+        })
         .child(
             h_flex()
                 .justify_between()

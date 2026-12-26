@@ -21,7 +21,7 @@ use crate::engine::EngineCommand;
 use crate::state::{ActiveModal, AppState, OptionsTab};
 use crate::theme::ThemePalette;
 use crate::ui::widgets::{
-    button, choice_chip, h_flex, key_chip, rf_input_row, switch_row, v_flex,
+    button, choice_chip, h_flex, key_chip, rf_input_row, switch_row, tab_chip, v_flex,
 };
 use crate::ui::{InputBundle, clipboard_text, clipboard_url};
 
@@ -67,6 +67,12 @@ pub fn render_modal(
         })
         .into_any_element();
 
+    let preset = settings_snapshot.motion_preset;
+    let eff_motion = if dm_win32::system_animations_enabled() {
+        preset
+    } else {
+        MotionPreset::Off
+    };
     let modal_key: u8 = match modal {
         ActiveModal::None => 0,
         ActiveModal::CommandPalette { .. } => 1,
@@ -88,7 +94,7 @@ pub fn render_modal(
             shrink_in_place,
             verify_sha256,
             error,
-        } => render_add_url(*shrink_in_place, *verify_sha256, error.clone(), p, s, settings_snapshot.motion_preset, state, inputs),
+        } => render_add_url(*shrink_in_place, *verify_sha256, error.clone(), p, s, eff_motion, state, inputs),
         ActiveModal::HotSwap { id, name, error } => {
             render_hot_swap(id.clone(), name.clone(), error.clone(), p, s, state, inputs)
         }
@@ -110,6 +116,7 @@ pub fn render_modal(
             tree.clone(),
             *piece_order,
             error.clone(),
+            eff_motion,
             p,
             state,
         ),
@@ -176,12 +183,14 @@ pub fn render_modal(
             torrent_search.has_more,
             torrent_search.error,
             torrent_search.has_torznab,
+            eff_motion,
             p,
             state,
             inputs,
         ),
         ActiveModal::Options { tab } => render_options(
             *tab,
+            eff_motion,
             p,
             state,
             inputs,
@@ -193,7 +202,6 @@ pub fn render_modal(
         ActiveModal::About => render_about(p, state, linked_to_rustyfiles),
     };
 
-    let preset = settings_snapshot.motion_preset;
     let frame = div()
         .absolute()
         .inset_0()
@@ -202,12 +210,12 @@ pub fn render_modal(
         .justify_center()
         .p(px(20.0))
         .child(card);
-    let animated_card: AnyElement = if preset.is_enabled() && dm_win32::system_animations_enabled() {
-        let ms = preset.reveal_ms().max(110);
+    let animated_card: AnyElement = if eff_motion.is_enabled() {
+        let ms = eff_motion.reveal_ms().max(130);
         frame
             .with_animation(
                 ("modal-pop", modal_key as usize),
-                Animation::new(Duration::from_millis(ms)).with_easing(move |t| preset.ease_spatial(t)),
+                Animation::new(Duration::from_millis(ms)).with_easing(move |t| eff_motion.ease_spatial(t)),
                 move |el, t| el.opacity(t.clamp(0.0, 1.0)).mt(px(16.0 * (1.0 - t))),
             )
             .into_any_element()
@@ -594,8 +602,10 @@ fn render_hot_swap(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_options(
     tab: OptionsTab,
+    eff_motion: MotionPreset,
     p: &ThemePalette,
     state: Entity<AppState>,
     inputs: InputBundle,
@@ -615,7 +625,7 @@ fn render_options(
     let mut tab_strip = h_flex().gap(px(6.0)).border_b_1().border_color(p.divider).pb(px(10.0));
     for (t, id, label) in tabs {
         let st_t = state.clone();
-        tab_strip = tab_strip.child(choice_chip(id, label, tab == t, p, move |_, _, cx| {
+        tab_strip = tab_strip.child(tab_chip(id, label, tab == t, eff_motion, p, move |_, _, cx| {
             st_t.update(cx, |st, cx| {
                 st.modal = ActiveModal::Options { tab: t };
                 cx.notify();
@@ -673,7 +683,7 @@ fn render_options(
                         });
                     })
                 })))
-                .child(switch_row("opt-sort", "Sort downloads by type", Some("Auto-route Archives, Media, and Software into subfolders"), cfg.sort_by_type_folders, motion, p, move |_, _, cx| {
+                .child(switch_row("opt-sort", "Sort downloads by type", Some("Auto-route into Images, Videos, Documents, Compressed, Softwares, and Games"), cfg.sort_by_type_folders, motion, p, move |_, _, cx| {
                     st_sort.update(cx, |st, cx| {
                         st.settings.sort_by_type_folders = !st.settings.sort_by_type_folders;
                         st.persist_settings();
@@ -1167,15 +1177,34 @@ fn render_options(
         .on_click(|_, _, cx| cx.stop_propagation())
         .child(div().text_size(px(p.px_scaled(15.5))).text_color(p.text).child("Slipstream Options"))
         .child(tab_strip)
-        .child(
+        .child({
+            let animated_body: AnyElement = if eff_motion.is_enabled() {
+                let ms = eff_motion.reveal_ms().max(150);
+                v_flex()
+                    .relative()
+                    .w_full()
+                    .child(body)
+                    .with_animation(
+                        ("opt-body-fade", tab as usize),
+                        Animation::new(Duration::from_millis(ms))
+                            .with_easing(move |t| eff_motion.ease_spatial(t)),
+                        |el, t| {
+                            el.opacity(0.45 + 0.55 * t.clamp(0.0, 1.0))
+                                .top(px(8.0 * (1.0 - t)))
+                        },
+                    )
+                    .into_any_element()
+            } else {
+                body
+            };
             v_flex()
                 .id("opt-body-scroll")
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
                 .pr(px(4.0))
-                .child(body),
-        )
+                .child(animated_body)
+        })
         .child(
             h_flex()
                 .justify_end()

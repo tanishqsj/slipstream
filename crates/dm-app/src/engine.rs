@@ -164,6 +164,13 @@ impl EngineHandle {
                         None => Vec::new(),
                     };
                     let mut active_download_dir = initial_settings.default_download_dir.clone();
+                    if initial_settings.sort_by_type_folders
+                        || active_download_dir
+                            .file_name()
+                            .is_some_and(|n| n == dm_core::SLIPSTREAM_DOWNLOADS_FOLDER)
+                    {
+                        dm_core::ensure_download_subfolders(&active_download_dir);
+                    }
                     let toasts_enabled = Arc::new(AtomicBool::new(initial_settings.toast_notifications));
 
                     let bridge_token = dm_aria2::supervisor::generate_rpc_secret();
@@ -351,6 +358,11 @@ impl EngineHandle {
                                             &item.name,
                                         );
                                     }
+                                    let client_clean = client_ev.clone();
+                                    let item_clean = item.clone();
+                                    tokio::spawn(async move {
+                                        cleanup_aria2_control_files(&item_clean, client_clean.as_ref()).await;
+                                    });
                                     run_post_process(item, storage_ev.clone(), rt_handle.clone());
                                 }
                                 EngineEvent::LinkExpired(item) => {
@@ -402,11 +414,8 @@ impl EngineHandle {
                                     .filter(|s| !s.trim().is_empty())
                                     .unwrap_or_else(|| extract_filename(&req.url));
                                 let cat = classify_category(&out);
-                                let mut dir = req.dir.clone().unwrap_or_else(|| active_download_dir.clone());
-                                if sort_by_type {
-                                    dir = dir.join(cat.label());
-                                    let _ = std::fs::create_dir_all(&dir);
-                                }
+                                let base_dir = req.dir.clone().unwrap_or_else(|| active_download_dir.clone());
+                                let dir = dm_core::resolve_download_dir(&base_dir, &out, sort_by_type);
                                 let mut item = DownloadItem::new_queued(
                                     uuid::Uuid::new_v4().to_string(),
                                     req.url.clone(),
@@ -575,6 +584,7 @@ impl EngineHandle {
                                 sequential_queue,
                             } => {
                                 if let Some(c) = &client {
+                                    let dir = dm_core::resolve_download_dir(&dir, &name, sort_by_type);
                                     // For SequentialFiles, start strictly with the first queued file.
                                     let initial_select = if piece_order == PieceOrder::SequentialFiles {
                                         sequential_queue.first().map(|i| i.to_string()).or(select_file)
@@ -786,6 +796,13 @@ impl EngineHandle {
                                 current_max_conn = settings.max_connections_per_server.clamp(1, 16);
                                 current_ua = settings.user_agent.clone();
                                 sort_by_type = settings.sort_by_type_folders;
+                                if sort_by_type
+                                    || active_download_dir
+                                        .file_name()
+                                        .is_some_and(|n| n == dm_core::SLIPSTREAM_DOWNLOADS_FOLDER)
+                                {
+                                    dm_core::ensure_download_subfolders(&active_download_dir);
+                                }
                                 current_head_mb = settings.sequential_head_mb;
                                 current_pick_magnet = settings.pick_magnet_files;
                                 toasts_enabled.store(settings.toast_notifications, Ordering::Relaxed);
@@ -1144,6 +1161,69 @@ fn open_in_explorer(path: PathBuf) {
             let _ = path;
         })
         .ok();
+}
+
+fn append_aria2_suffix(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(".aria2");
+    PathBuf::from(s)
+}
+
+/// Deletes leftover `.aria2` control files once a download is completely finished (never while
+/// active, paused, errored, link-expired, or seeding).
+async fn cleanup_aria2_control_files(item: &DownloadItem, client: Option<&Aria2Client>) {
+    if item.status != DownloadStatus::Complete || item.is_seeding {
+        return;
+    }
+    let mut candidates = vec![
+        append_aria2_suffix(&item.dest_path()),
+        append_aria2_suffix(&item.dir.join(&item.name)),
+    ];
+    if let (Some(c), Some(gid)) = (client, item.gid.as_deref())
+        && let Ok(files) = c.get_files(gid).await
+    {
+        for entry in files {
+            if let Some(p_str) = entry.get("path").and_then(serde_json::Value::as_str)
+                && !p_str.is_empty()
+            {
+                let p = Path::new(p_str);
+                candidates.push(append_aria2_suffix(p));
+                if let Some(parent) = p.parent()
+                    && parent != item.dir
+                    && parent.starts_with(&item.dir)
+                {
+                    candidates.push(append_aria2_suffix(parent));
+                }
+            }
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
+
+    let mut retry = Vec::new();
+    for path in candidates {
+        if !path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().ends_with(".aria2"))
+            || !path.is_file()
+        {
+            continue;
+        }
+        if let Err(e) = std::fs::remove_file(&path) {
+            log::debug!("retrying .aria2 cleanup for {}: {e}", path.display());
+            retry.push(path);
+        }
+    }
+    if !retry.is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        for path in retry {
+            if path.is_file()
+                && let Err(e) = std::fs::remove_file(&path)
+            {
+                log::warn!("failed to remove leftover control file {}: {e}", path.display());
+            }
+        }
+    }
 }
 
 fn emit_unavailable(tx: &Sender<EngineSnapshot>, items: Vec<DownloadItem>, reason: String) {

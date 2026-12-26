@@ -769,7 +769,7 @@ impl Default for AppSettings {
             timeout_secs: 30,
             stream_piece_selector: "default".to_string(),
             proxy_url: String::new(),
-            sort_by_type_folders: false,
+            sort_by_type_folders: true,
             seed_ratio: "0.0".to_string(),
             seed_time_mins: 0,
             register_torrents: false,

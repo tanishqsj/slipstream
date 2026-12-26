@@ -570,6 +570,65 @@ pub fn switch_row(
         )
 }
 
+/// Tab chip with a fluid animated center-out accent underline for tab strips.
+pub fn tab_chip(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    preset: MotionPreset,
+    p: &ThemePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let id_str: SharedString = id.into();
+    let ind_id = SharedString::from(format!("{id_str}-ind"));
+    let hover = p.hover;
+    let accent = p.accent;
+    div()
+        .id(id_str)
+        .relative()
+        .px(px(10.0))
+        .py(px(5.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(if selected { p.accent.opacity(0.45) } else { p.border })
+        .bg(if selected { p.selection } else { p.content_bg })
+        .cursor_pointer()
+        .hover(move |s| s.bg(if selected { p.selection } else { hover }))
+        .text_size(px(p.px_scaled(11.5)))
+        .text_color(if selected { p.accent } else { p.text_secondary })
+        .on_click(move |ev, window, cx| {
+            cx.stop_propagation();
+            on_click(ev, window, cx);
+        })
+        .when(selected, |el| {
+            let bar = div()
+                .absolute()
+                .left(px(8.0))
+                .right(px(8.0))
+                .bottom(px(0.0))
+                .h(px(2.0))
+                .rounded_full()
+                .bg(accent);
+            if preset.is_enabled() {
+                let ms = preset.reveal_ms().max(130);
+                el.child(bar.with_animation(
+                    ind_id,
+                    Animation::new(Duration::from_millis(ms))
+                        .with_easing(move |t| preset.ease_spatial(t)),
+                    |d, t| {
+                        let inset = (10.0 * (1.0 - t.clamp(0.0, 1.0))).max(0.0);
+                        d.opacity(t.clamp(0.0, 1.0))
+                            .left(px(8.0 + inset))
+                            .right(px(8.0 + inset))
+                    },
+                ))
+            } else {
+                el.child(bar)
+            }
+        })
+        .child(label.into())
+}
+
 /// Selectable chip used in Options steppers (connections, concurrency, speed presets, theme, material).
 pub fn choice_chip(
     id: impl Into<SharedString>,
@@ -619,6 +678,7 @@ pub fn menu_item(
         .rounded(px(5.0))
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
+        .active({ let pressed = p.pressed; move |s| s.bg(pressed) })
         .text_size(px(p.px_scaled(12.0)))
         .text_color(p.text)
         .on_click(move |ev, window, cx| {

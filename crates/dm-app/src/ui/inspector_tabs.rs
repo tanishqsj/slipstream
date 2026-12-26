@@ -3,7 +3,8 @@
 //! `Peers` (IP:port, client tag, speed, progress %, flags), and `Trackers` (announce tiers + add).
 
 use dm_core::{
-    InspectorDetail, TorrentFileEntry, format_bytes, format_speed, is_streamable_media,
+    InspectorDetail, MotionPreset, TorrentFileEntry, format_bytes, format_speed,
+    is_streamable_media,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -17,22 +18,24 @@ use crate::state::{AppState, InspectorTab};
 use crate::theme::ThemePalette;
 use crate::ui::InputBundle;
 use crate::ui::widgets::{
-    badge, button, choice_chip, h_flex, progress_bar, rf_input_row, row_icon_btn, v_flex,
+    badge, button, h_flex, progress_bar, rf_input_row, row_icon_btn, tab_chip, v_flex,
 };
 use crate::ui::clipboard_text;
 
 pub fn render_inspector_tab_strip(
     active: InspectorTab,
+    preset: MotionPreset,
     p: &ThemePalette,
     state: Entity<AppState>,
 ) -> AnyElement {
     let mut strip = h_flex().gap(px(4.0));
     for tab in InspectorTab::ALL {
         let s = state.clone();
-        strip = strip.child(choice_chip(
+        strip = strip.child(tab_chip(
             format!("insp-tab-{}", tab.label()),
             tab.label(),
             active == tab,
+            preset,
             p,
             move |_, _, cx| {
                 s.update(cx, |st, cx| {

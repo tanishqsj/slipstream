@@ -51,6 +51,7 @@ pub fn run_headless(data_dir: PathBuf, downloads_dir: PathBuf) -> Result<(), Str
         .map_err(|e| e.to_string())?;
 
     rt.block_on(async move {
+        dm_core::ensure_download_subfolders(&downloads_dir);
         let cfg = Aria2Config::new(data_dir.clone(), downloads_dir)?;
         let secret = cfg.rpc_secret.clone();
         let rpc_url = cfg.rpc_url();

@@ -45,7 +45,9 @@ fn app_local_data_dir() -> PathBuf {
 }
 
 fn default_downloads_dir() -> PathBuf {
-    dirs::download_dir().unwrap_or_else(app_local_data_dir)
+    dirs::download_dir()
+        .unwrap_or_else(app_local_data_dir)
+        .join(dm_core::SLIPSTREAM_DOWNLOADS_FOLDER)
 }
 
 fn resolve_initial_look(args: &LaunchArgs) -> (LookConfig, Option<PathBuf>) {

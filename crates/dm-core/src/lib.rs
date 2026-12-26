@@ -103,6 +103,72 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+/// Default subfolder inside the user's Downloads directory.
+pub const SLIPSTREAM_DOWNLOADS_FOLDER: &str = "Slipstream Downloads";
+
+/// Category subfolders automatically created inside the Slipstream downloads folder.
+pub const CATEGORY_SUBFOLDERS: [&str; 6] = [
+    "Images",
+    "Videos",
+    "Documents",
+    "Compressed",
+    "Softwares",
+    "Games",
+];
+
+/// Returns the target subfolder name (`Images`, `Videos`, `Documents`, `Compressed`,
+/// `Softwares`, or `Games`) for a filename, or `None` to keep it in the root folder.
+pub fn subfolder_for_filename(filename: &str) -> Option<&'static str> {
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" | "ico" | "tif" | "tiff"
+        | "avif" | "heic" | "psd" | "raw" => Some("Images"),
+        "mp4" | "mkv" | "webm" | "avi" | "mov" | "wmv" | "flv" | "m4v" | "mpg" | "mpeg"
+        | "ts" | "3gp" => Some("Videos"),
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "rtf"
+        | "csv" | "odt" | "ods" | "odp" | "epub" | "mobi" | "djvu" | "json" | "xml" => {
+            Some("Documents")
+        }
+        "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "zst" | "bz2" | "tgz" | "tbz2" | "txz"
+        | "cab" | "lzma" | "iso" => Some("Compressed"),
+        "exe" | "msi" | "msix" | "appx" | "dmg" | "deb" | "rpm" | "pkg" | "whl" | "apk"
+        | "appimage" | "bat" | "cmd" | "ps1" => Some("Softwares"),
+        "nsp" | "xci" | "nsz" | "rom" | "gba" | "gbc" | "nes" | "snes" | "smc" | "n64"
+        | "z64" | "nds" | "3ds" | "cia" | "chd" | "wad" | "wbfs" | "rvz" | "vpk" | "cue"
+        | "nrg" | "mdf" | "mds" | "pak" | "unitypackage" | "mcpack" | "mcworld" => Some("Games"),
+        _ => None,
+    }
+}
+
+/// Ensures the root downloads folder and all 6 default category subfolders exist on disk.
+pub fn ensure_download_subfolders(base_dir: &std::path::Path) {
+    let _ = std::fs::create_dir_all(base_dir);
+    for folder in CATEGORY_SUBFOLDERS {
+        let _ = std::fs::create_dir_all(base_dir.join(folder));
+    }
+}
+
+/// Resolves the destination directory for a file, routing into its category subfolder when enabled.
+pub fn resolve_download_dir(
+    base_dir: &std::path::Path,
+    filename: &str,
+    sort_by_type: bool,
+) -> std::path::PathBuf {
+    let target = if sort_by_type {
+        match subfolder_for_filename(filename) {
+            Some(sub) => base_dir.join(sub),
+            None => base_dir.to_path_buf(),
+        }
+    } else {
+        base_dir.to_path_buf()
+    };
+    let _ = std::fs::create_dir_all(&target);
+    target
+}
+
 /// Classifies a filename into a sidebar category based on extension.
 pub fn classify_category(filename: &str) -> FileCategory {
     let ext = filename
@@ -233,6 +299,14 @@ mod tests {
         assert_eq!(classify_category("clip.mkv"), FileCategory::Media);
         assert_eq!(classify_category("setup.msi"), FileCategory::Software);
         assert_eq!(classify_category("weights.safetensors"), FileCategory::Other);
+
+        assert_eq!(subfolder_for_filename("photo.png"), Some("Images"));
+        assert_eq!(subfolder_for_filename("movie.mkv"), Some("Videos"));
+        assert_eq!(subfolder_for_filename("manual.pdf"), Some("Documents"));
+        assert_eq!(subfolder_for_filename("backup.tar.zst"), Some("Compressed"));
+        assert_eq!(subfolder_for_filename("installer.exe"), Some("Softwares"));
+        assert_eq!(subfolder_for_filename("mario.nsp"), Some("Games"));
+        assert_eq!(subfolder_for_filename("weights.safetensors"), None);
     }
 
     #[test]

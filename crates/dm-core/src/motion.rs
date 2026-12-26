@@ -52,12 +52,12 @@ impl MotionPreset {
         }
     }
 
-    /// Duration in milliseconds for eased pop-in / dropdown animations.
+    /// Duration in milliseconds for eased pop-in / dropdown / tab-switch animations.
     pub fn reveal_ms(self) -> u64 {
         match self {
-            Self::Snappy => 165,
-            Self::Bouncy => 230,
-            Self::Calm => 190,
+            Self::Snappy => 200,
+            Self::Bouncy => 255,
+            Self::Calm => 225,
             Self::Off => 0,
         }
     }

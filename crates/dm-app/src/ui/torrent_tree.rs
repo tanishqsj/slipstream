@@ -1,7 +1,7 @@
 //! Virtualized `.torrent` folder-tree picker modal backed by `uniform_list`
 //! (handles 10,000+ file torrents smoothly at 120 FPS, modeled on `rustyfiles`'s `torrent_choice.rs`).
 
-use dm_core::{PieceOrder, TorrentMark, TorrentTree, format_bytes};
+use dm_core::{MotionPreset, PieceOrder, TorrentMark, TorrentTree, format_bytes};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -12,7 +12,7 @@ use rf_ui::{Icon, IconName};
 use crate::engine::EngineCommand;
 use crate::state::{ActiveModal, AppState};
 use crate::theme::ThemePalette;
-use crate::ui::widgets::{badge, button, choice_chip, h_flex, v_flex};
+use crate::ui::widgets::{badge, button, choice_chip, h_flex, tab_chip, v_flex};
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_torrent_picker(
@@ -24,6 +24,7 @@ pub fn render_torrent_picker(
     tree: TorrentTree,
     piece_order: PieceOrder,
     error: Option<String>,
+    preset: MotionPreset,
     p: &ThemePalette,
     state: Entity<AppState>,
 ) -> AnyElement {
@@ -282,10 +283,11 @@ pub fn render_torrent_picker(
                 )
                 .children(PieceOrder::ALL.into_iter().map(|mode| {
                     let s = state.clone();
-                    choice_chip(
+                    tab_chip(
                         format!("tt-po-{}", mode.label()),
                         mode.label(),
                         piece_order == mode,
+                        preset,
                         p,
                         move |_, _, cx| {
                             s.update(cx, |st, cx| {

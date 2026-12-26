@@ -15,46 +15,87 @@ use crate::theme::ThemePalette;
 use crate::ui::InputBundle;
 use crate::ui::widgets::{h_flex, menu_divider, menu_item, v_flex};
 
-const MENUS: [(MenuId, &str, &str, f32); 6] = [
-    (MenuId::Tasks, "menu-tasks", "Tasks", 8.0),
-    (MenuId::File, "menu-file", "File", 58.0),
-    (MenuId::Downloads, "menu-downloads", "Downloads", 96.0),
-    (MenuId::View, "menu-view", "View", 174.0),
-    (MenuId::Options, "menu-options", "Options", 220.0),
-    (MenuId::Help, "menu-help", "Help", 282.0),
+const MENUS: [(MenuId, &str, &str, f32, f32); 6] = [
+    (MenuId::Tasks, "menu-tasks", "Tasks", 6.0, 54.0),
+    (MenuId::File, "menu-file", "File", 62.0, 42.0),
+    (MenuId::Downloads, "menu-downloads", "Downloads", 106.0, 84.0),
+    (MenuId::View, "menu-view", "View", 192.0, 48.0),
+    (MenuId::Options, "menu-options", "Options", 242.0, 64.0),
+    (MenuId::Help, "menu-help", "Help", 308.0, 48.0),
 ];
+
+/// Returns `(left_px, width_px)` for a menu bar button so springs can glide seamlessly between them.
+pub fn menu_button_rect(id: MenuId) -> (f32, f32) {
+    MENUS
+        .iter()
+        .find(|(m, _, _, _, _)| *m == id)
+        .map_or((6.0, 54.0), |(_, _, _, x, w)| (*x, *w))
+}
 
 pub fn render_menu_bar(
     open_menu: Option<MenuId>,
+    pill_x: f32,
+    pill_w: f32,
     p: &ThemePalette,
     state: Entity<AppState>,
 ) -> AnyElement {
     let hover = p.hover;
     let mut bar = h_flex()
+        .relative()
         .h(px(28.0))
         .w_full()
-        .px(px(6.0))
-        .gap(px(2.0))
         .border_b_1()
         .border_color(p.divider)
         .bg(p.sidebar_bg);
 
-    for (menu_id, elem_id, label, _) in MENUS {
+    // Smoothly gliding active menu highlight pill.
+    if open_menu.is_some() && pill_w > 1.0 {
+        bar = bar.child(
+            div()
+                .absolute()
+                .top(px(3.0))
+                .bottom(px(3.0))
+                .left(px(pill_x))
+                .w(px(pill_w))
+                .rounded(px(5.0))
+                .bg(p.selection)
+                .border_1()
+                .border_color(p.accent.opacity(0.28)),
+        );
+    }
+
+    for (menu_id, elem_id, label, left_x, btn_w) in MENUS {
         let active = open_menu == Some(menu_id);
-        let st = state.clone();
+        let st_click = state.clone();
+        let st_hover = state.clone();
         bar = bar.child(
             div()
                 .id(elem_id)
-                .px(px(8.0))
-                .py(px(3.0))
-                .rounded(px(4.0))
+                .absolute()
+                .top(px(3.0))
+                .bottom(px(3.0))
+                .left(px(left_x))
+                .w(px(btn_w))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.0))
                 .cursor_pointer()
-                .bg(if active { p.selection } else { p.sidebar_bg })
-                .hover(move |s| s.bg(if active { p.selection } else { hover }))
+                .hover(move |s| s.bg(if active { gpui::transparent_black() } else { hover }))
                 .text_size(px(p.px_scaled(12.0)))
                 .text_color(if active { p.text } else { p.text_secondary })
+                .on_hover(move |hovered: &bool, _, cx| {
+                    if *hovered {
+                        st_hover.update(cx, |st, cx| {
+                            if st.open_menu.is_some() && st.open_menu != Some(menu_id) {
+                                st.open_menu = Some(menu_id);
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
                 .on_click(move |_, _, cx| {
-                    st.update(cx, |st, cx| {
+                    st_click.update(cx, |st, cx| {
                         st.open_menu = if st.open_menu == Some(menu_id) {
                             None
                         } else {
@@ -70,10 +111,13 @@ pub fn render_menu_bar(
     bar.into_any_element()
 }
 
-/// Renders the active dropdown overlay positioned under the opened menu bar button.
+/// Renders the active dropdown overlay positioned at `drop_left_px` (spring-glided when switching menus).
+#[allow(clippy::too_many_arguments)]
 pub fn render_menu_dropdown(
     open_menu: Option<MenuId>,
     top_px: f32,
+    drop_left_px: f32,
+    from_other_menu: bool,
     p: &ThemePalette,
     state: Entity<AppState>,
     inputs: InputBundle,
@@ -83,10 +127,6 @@ pub fn render_menu_dropdown(
     let Some(menu_id) = open_menu else {
         return Vec::new();
     };
-    let left_px = MENUS
-        .iter()
-        .find(|(id, _, _, _)| *id == menu_id)
-        .map_or(8.0, |(_, _, _, x)| *x);
 
     let st_dismiss = state.clone();
     let dismiss = div()
@@ -111,11 +151,28 @@ pub fn render_menu_dropdown(
     };
 
     let preset = cfg.motion_preset;
+    let anim_on = preset.is_enabled() && dm_win32::system_animations_enabled();
+    let inner: AnyElement = if anim_on && from_other_menu {
+        let ms = (preset.reveal_ms() * 3 / 4).max(120);
+        v_flex()
+            .relative()
+            .w_full()
+            .child(panel)
+            .with_animation(
+                ("menu-inner", menu_id as usize),
+                Animation::new(Duration::from_millis(ms)).with_easing(move |t| preset.ease_spatial(t)),
+                |el, t| el.opacity(t.clamp(0.0, 1.0)).top(px(4.0 * (1.0 - t))),
+            )
+            .into_any_element()
+    } else {
+        panel
+    };
+
     let card = v_flex()
         .id("menu-card")
         .absolute()
         .top(px(top_px))
-        .left(px(left_px))
+        .left(px(drop_left_px))
         .w(px(252.0))
         .p(px(5.0))
         .rounded(px(8.0))
@@ -126,11 +183,11 @@ pub fn render_menu_dropdown(
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(|_, _, cx| cx.stop_propagation())
-        .child(panel);
-    let card_el: AnyElement = if preset.is_enabled() && dm_win32::system_animations_enabled() {
-        let ms = (preset.reveal_ms() * 3 / 4).max(95);
+        .child(inner);
+    let card_el: AnyElement = if anim_on && !from_other_menu {
+        let ms = (preset.reveal_ms() * 4 / 5).max(125);
         card.with_animation(
-            ("menu-pop", menu_id as usize),
+            "menu-pop-open",
             Animation::new(Duration::from_millis(ms)).with_easing(move |t| preset.ease_spatial(t)),
             move |el, t| {
                 el.opacity(t.clamp(0.0, 1.0))
