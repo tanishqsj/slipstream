@@ -39,7 +39,7 @@ pub fn is_autostart_enabled() -> bool {
 pub fn set_autostart(enabled: bool, exe_path: &std::path::Path) -> Result<(), String> {
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-        RegCreateKeyExW, RegDeleteValueW, RegSetValueExW,
+        RegCreateKeyExW, RegSetValueExW,
     };
     use windows::core::PCWSTR;
     if !enabled {

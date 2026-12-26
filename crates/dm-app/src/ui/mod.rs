@@ -1069,7 +1069,7 @@ impl Render for SlipstreamWindow {
                     .when(item.status == DownloadStatus::Waiting && item.gid.is_some(), |el| {
                         let g_top = item.gid.clone().unwrap_or_default();
                         let g_up = g_top.clone();
-                        let g_dn = g_top;
+                        let g_dn = g_top.clone();
                         el.child(
                             h_flex().gap(px(6.0))
                                 .child(button("btn-q-top", "Top", None, false, &p, cx.listener(move |this, _, _, cx| {
