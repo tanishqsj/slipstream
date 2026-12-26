@@ -130,6 +130,224 @@ pub enum EngineHealth {
     Unavailable { reason: String },
 }
 
+/// BitTorrent piece ordering strategy backed by `aria2c 1.37.0` options.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PieceOrder {
+    /// Native `aria2c` rarest-first / random swarm order (fastest & healthiest).
+    #[default]
+    SwarmRandom,
+    /// `bt-prioritize-piece=head=<SIZE>M,tail=4M` for fast streaming preview.
+    SequentialPreview,
+    /// Rolling `select-file` queue: downloads selected files strictly one after another.
+    SequentialFiles,
+}
+
+impl PieceOrder {
+    pub const ALL: [Self; 3] = [
+        Self::SwarmRandom,
+        Self::SequentialPreview,
+        Self::SequentialFiles,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SwarmRandom => "Random / Swarm",
+            Self::SequentialPreview => "Sequential Preview",
+            Self::SequentialFiles => "Sequential Files",
+        }
+    }
+
+    /// Returns the `bt-prioritize-piece` value for `aria2c`, or `None` for swarm order.
+    pub fn aria2_prioritize_value(self, head_mb: u32) -> Option<String> {
+        let mb = head_mb.clamp(1, 256);
+        match self {
+            Self::SwarmRandom => None,
+            Self::SequentialPreview | Self::SequentialFiles => {
+                Some(format!("head={mb}M,tail=4M"))
+            }
+        }
+    }
+}
+
+/// BitTorrent encryption mode mapped directly to `aria2c 1.37.0` flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BtEncryption {
+    #[default]
+    AllowPlain,
+    RequireCrypto,
+    ForceArc4,
+}
+
+impl BtEncryption {
+    pub const ALL: [Self; 3] = [Self::AllowPlain, Self::RequireCrypto, Self::ForceArc4];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AllowPlain => "Allow Plain",
+            Self::RequireCrypto => "Require Crypto",
+            Self::ForceArc4 => "Force ARC4",
+        }
+    }
+}
+
+/// Per-file detail returned on demand from `aria2.getFiles(gid)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TorrentFileEntry {
+    pub index: usize,
+    pub path: String,
+    pub length: u64,
+    pub completed: u64,
+    pub selected: bool,
+}
+
+impl TorrentFileEntry {
+    pub fn name(&self) -> String {
+        std::path::Path::new(&self.path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.clone())
+    }
+
+    pub fn progress(&self) -> f32 {
+        if self.length == 0 {
+            return 0.0;
+        }
+        (self.completed as f64 / self.length as f64).clamp(0.0, 1.0) as f32
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.length > 0 && self.completed >= self.length
+    }
+}
+
+/// Per-peer detail returned on demand from `aria2.getPeers(gid)`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TorrentPeerEntry {
+    pub addr: String,
+    pub peer_id: String,
+    pub down_bps: u64,
+    pub up_bps: u64,
+    pub seeder: bool,
+    pub progress: f32,
+    pub flags: String,
+}
+
+/// Tracker or HTTP mirror entry shown in Inspector → Trackers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackerEntry {
+    pub url: String,
+    pub tier: usize,
+}
+
+/// Live on-demand detail snapshot for the currently selected download in the Inspector.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct InspectorDetail {
+    pub gid: String,
+    pub files: Vec<TorrentFileEntry>,
+    pub peers: Vec<TorrentPeerEntry>,
+    pub trackers: Vec<TrackerEntry>,
+}
+
+/// Computes the next `select-file` argument for `SequentialFiles` mode: keeps completed files
+/// plus the single next incomplete file from `ordered_queue` (1-indexed).
+pub fn next_sequential_selection(
+    files: &[TorrentFileEntry],
+    ordered_queue: &[usize],
+) -> Option<String> {
+    if ordered_queue.is_empty() || files.is_empty() {
+        return None;
+    }
+    let mut keep = Vec::new();
+    let mut added_active = false;
+    for &idx in ordered_queue {
+        let Some(entry) = files.iter().find(|f| f.index == idx) else {
+            continue;
+        };
+        if entry.is_complete() {
+            keep.push(idx);
+        } else if !added_active {
+            keep.push(idx);
+            added_active = true;
+        }
+    }
+    if keep.is_empty() {
+        return None;
+    }
+    let current_selected: Vec<usize> = files
+        .iter()
+        .filter(|f| f.selected)
+        .map(|f| f.index)
+        .collect();
+    let mut sorted_keep = keep.clone();
+    sorted_keep.sort_unstable();
+    let mut sorted_cur = current_selected;
+    sorted_cur.sort_unstable();
+    if sorted_keep == sorted_cur {
+        return None;
+    }
+    Some(
+        sorted_keep
+            .into_iter()
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
+
+/// Computes fraction of set bits in a peer hex bitfield.
+pub fn peer_progress_from_bitfield(hex: &str) -> f32 {
+    let mut set = 0u32;
+    let mut total = 0u32;
+    for b in hex.bytes() {
+        let nibble = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => continue,
+        };
+        set += nibble.count_ones();
+        total += 4;
+    }
+    if total == 0 {
+        0.0
+    } else {
+        (set as f32 / total as f32).clamp(0.0, 1.0)
+    }
+}
+
+/// Formats compact peer choking/seeding flags (`S` = seeder, `D` = downloading, `U` = uploading).
+pub fn format_peer_flags(seeder: bool, am_choking: bool, peer_choking: bool) -> String {
+    let mut out = String::with_capacity(4);
+    if seeder {
+        out.push('S');
+    } else {
+        out.push('L');
+    }
+    if !peer_choking {
+        out.push('D');
+    }
+    if !am_choking {
+        out.push('U');
+    }
+    out
+}
+
+/// Decodes aria2's percent-encoded 20-byte `peerId` into a compact readable tag.
+pub fn decode_peer_id(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return "Peer".to_string();
+    }
+    // Common Azureus-style prefix `-qB4650-`, `-TR4050-`, `-UT360W-`, `A2-1-37-`
+    let cleaned = s.replace("%2D", "-").replace("%2d", "-");
+    if cleaned.starts_with('-') && cleaned.chars().count() >= 8 {
+        return cleaned.chars().skip(1).take(6).collect();
+    }
+    cleaned.chars().take(8).collect()
+}
+
 /// Precomputed formatted strings & disk status produced off-thread in `dm-aria2::poller`
 /// so GPUI's `uniform_list` paint loop does zero formatting or disk I/O per frame.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +413,11 @@ pub struct DownloadItem {
     pub uploaded_bytes: u64,
     #[serde(default)]
     pub seed_ratio: f32,
+    #[serde(default)]
+    pub piece_order: PieceOrder,
+    /// Ordered 1-indexed file selection queue used in `PieceOrder::SequentialFiles`.
+    #[serde(default)]
+    pub sequential_queue: Vec<usize>,
     /// Pre-formatted strings & off-thread disk check for zero-allocation UI frames.
     #[serde(default)]
     pub display: RowDisplayCache,
@@ -240,6 +463,8 @@ impl DownloadItem {
             is_seeding: false,
             uploaded_bytes: 0,
             seed_ratio: 0.0,
+            piece_order: PieceOrder::SwarmRandom,
+            sequential_queue: Vec::new(),
             display: RowDisplayCache::default(),
             created_at: now,
             updated_at: now,
@@ -477,6 +702,20 @@ pub struct AppSettings {
     // Optional user-configured Torznab (Prowlarr / Jackett) indexer
     pub torznab_url: String,
     pub torznab_api_key: String,
+    // Full-scale BitTorrent options
+    pub default_piece_order: PieceOrder,
+    pub sequential_head_mb: u32,
+    pub pick_magnet_files: bool,
+    pub upload_limit_bps: u64,
+    pub per_torrent_upload_limit_bps: u64,
+    pub bt_enable_dht: bool,
+    pub bt_enable_dht6: bool,
+    pub bt_enable_pex: bool,
+    pub bt_encryption: BtEncryption,
+    pub bt_listen_port: String,
+    pub bt_dht_listen_port: String,
+    pub bt_extra_trackers: String,
+    pub bt_exclude_trackers: String,
 }
 
 impl Default for AppSettings {
@@ -518,6 +757,19 @@ impl Default for AppSettings {
             register_torrents: false,
             torznab_url: String::new(),
             torznab_api_key: String::new(),
+            default_piece_order: PieceOrder::SwarmRandom,
+            sequential_head_mb: 16,
+            pick_magnet_files: true,
+            upload_limit_bps: 0,
+            per_torrent_upload_limit_bps: 0,
+            bt_enable_dht: true,
+            bt_enable_dht6: true,
+            bt_enable_pex: true,
+            bt_encryption: BtEncryption::AllowPlain,
+            bt_listen_port: "6881-6999".to_string(),
+            bt_dht_listen_port: "6881-6999".to_string(),
+            bt_extra_trackers: String::new(),
+            bt_exclude_trackers: String::new(),
         }
     }
 }

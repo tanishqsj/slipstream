@@ -1,7 +1,7 @@
 //! Virtualized `.torrent` folder-tree picker modal backed by `uniform_list`
 //! (handles 10,000+ file torrents smoothly at 120 FPS, modeled on `rustyfiles`'s `torrent_choice.rs`).
 
-use dm_core::{TorrentMark, TorrentTree, format_bytes};
+use dm_core::{PieceOrder, TorrentMark, TorrentTree, format_bytes};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -19,6 +19,7 @@ pub fn render_torrent_picker(
     name: String,
     base64: String,
     tree: TorrentTree,
+    piece_order: PieceOrder,
     error: Option<String>,
     p: &ThemePalette,
     state: Entity<AppState>,
@@ -231,6 +232,35 @@ pub fn render_torrent_picker(
                 ),
         )
         .child(
+            h_flex()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(p.px_scaled(11.0)))
+                        .text_color(p.text_tertiary)
+                        .child("Piece order:"),
+                )
+                .children(PieceOrder::ALL.into_iter().map(|mode| {
+                    let s = state.clone();
+                    choice_chip(
+                        format!("tt-po-{}", mode.label()),
+                        mode.label(),
+                        piece_order == mode,
+                        p,
+                        move |_, _, cx| {
+                            s.update(cx, |st, cx| {
+                                if let ActiveModal::TorrentPicker { piece_order, .. } =
+                                    &mut st.modal
+                                {
+                                    *piece_order = mode;
+                                }
+                                cx.notify();
+                            });
+                        },
+                    )
+                })),
+        )
+        .child(
             div()
                 .flex_1()
                 .min_h_0()
@@ -269,22 +299,34 @@ pub fn render_torrent_picker(
                         let b64 = base64.clone();
                         let tname = name.clone();
                         st_dl.update(cx, |st, cx| {
-                            if let ActiveModal::TorrentPicker { tree, error, .. } = &mut st.modal {
+                            if let ActiveModal::TorrentPicker {
+                                tree,
+                                piece_order,
+                                error,
+                                ..
+                            } = &mut st.modal
+                            {
                                 if tree.chosen().is_empty() {
                                     *error = Some("Select at least one file.".into());
                                     cx.notify();
                                     return;
                                 }
                                 let select_file = tree.aria2_select_file_arg();
+                                let sequential_queue: Vec<usize> = tree
+                                    .order
+                                    .iter()
+                                    .filter(|&&orig| tree.checked[orig])
+                                    .map(|&orig| orig + 1)
+                                    .collect();
                                 let dir = st.settings.default_download_dir.clone();
-                                let prioritize_head =
-                                    st.settings.stream_piece_selector == "inorder";
+                                let order = *piece_order;
                                 st.engine.send(EngineCommand::AddTorrent {
                                     base64: b64,
                                     name: tname,
                                     dir,
                                     select_file,
-                                    prioritize_head,
+                                    piece_order: order,
+                                    sequential_queue,
                                 });
                                 st.modal = ActiveModal::None;
                             }

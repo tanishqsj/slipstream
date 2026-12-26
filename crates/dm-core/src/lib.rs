@@ -17,16 +17,18 @@ pub use look::{
     discover_look_path, load_look_file, parse_hex_color,
 };
 pub use models::{
-    AddDownloadRequest, AppSettings, DownloadItem, DownloadStatus, DriveInfo, EngineHealth,
-    EngineSnapshot, FileCategory, HostRule, HotSwapRequest, PostProcessOptions, QueueFilter,
-    RowDisplayCache, SpeedLimit,
+    AddDownloadRequest, AppSettings, BtEncryption, DownloadItem, DownloadStatus, DriveInfo,
+    EngineHealth, EngineSnapshot, FileCategory, HostRule, HotSwapRequest, InspectorDetail,
+    PieceOrder, PostProcessOptions, QueueFilter, RowDisplayCache, SpeedLimit, TorrentFileEntry,
+    TorrentPeerEntry, TrackerEntry, decode_peer_id, format_peer_flags, next_sequential_selection,
+    peer_progress_from_bitfield,
 };
 pub use motion::{MotionPreset, RectSpring, Spring};
 pub use ring_buffer::{SPARKLINE_SAMPLES, SpeedRingBuffer};
 pub use torrent_search::{
     TorrentCategory, TorrentSearchResult, TorrentSort, build_archive_org_search_url,
-    build_torznab_search_url, parse_archive_org_response, parse_torznab_rss, sort_search_results,
-    url_encode,
+    build_torznab_search_url, merge_unique_results, parse_archive_org_response, parse_torznab_rss,
+    sort_search_results, url_encode,
 };
 pub use torrent_tree::{
     TorrentMark, TorrentMetadata, TorrentNode, TorrentTree, base64_encode, hd_stream_path,

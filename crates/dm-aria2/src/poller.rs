@@ -12,14 +12,15 @@ use chrono::Utc;
 use crossbeam_channel::Sender;
 use dm_core::bitfield::{heatmap_to_segments, hex_to_buckets};
 use dm_core::{
-    DownloadItem, DownloadStatus, EngineHealth, EngineSnapshot, PostProcessOptions, SpeedLimit,
-    SpeedRingBuffer, classify_category, extract_filename, is_link_expired_error,
+    DownloadItem, DownloadStatus, EngineHealth, EngineSnapshot, InspectorDetail, PieceOrder,
+    PostProcessOptions, SpeedLimit, SpeedRingBuffer, classify_category, extract_filename,
+    is_link_expired_error, next_sequential_selection,
 };
 use dm_win32::{SleepLock, list_drives};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::rpc::Aria2Client;
+use crate::rpc::{Aria2Client, parse_files_json, parse_peers_json, parse_trackers_json};
 use crate::ws::{Aria2Event, spawn_ws_listener};
 
 #[derive(Clone, Debug)]
@@ -27,6 +28,8 @@ pub enum EngineEvent {
     Completed(DownloadItem),
     LinkExpired(DownloadItem),
     Failed(DownloadItem),
+    MetadataReady { gid: String, info_hash: String, meta_dir: PathBuf },
+    MetadataFailed { gid: String, reason: String },
 }
 
 #[derive(Clone, Debug)]
@@ -35,6 +38,10 @@ pub enum PollerCommand {
     Remove(String),
     HotSwapped { id: String, new_url: String, new_gid: String },
     UpdatePostProcess { id: String, opts: PostProcessOptions },
+    SetPieceOrder { id: String, order: PieceOrder, queue: Vec<usize> },
+    TrackMetadata { gid: String, meta_dir: PathBuf },
+    UntrackMetadata { gid: String },
+    SetInspectGid(Option<String>),
     SetSpeedLimit(SpeedLimit),
     SetBlockSleep(bool),
 }
@@ -61,6 +68,7 @@ impl Drop for PollerHandle {
 }
 
 /// Spawns the 350 ms polling task + WebSocket listener.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_poller(
     client: Aria2Client,
     ws_url: String,
@@ -68,6 +76,7 @@ pub fn spawn_poller(
     initial_items: Vec<DownloadItem>,
     initial_limit: SpeedLimit,
     snapshot_tx: Sender<EngineSnapshot>,
+    detail_tx: Sender<InspectorDetail>,
     event_tx: mpsc::Sender<EngineEvent>,
 ) -> PollerHandle {
     let stop = Arc::new(AtomicBool::new(false));
@@ -81,6 +90,8 @@ pub fn spawn_poller(
             .map(|item| (item.id.clone(), item))
             .collect();
         let mut removed_gids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut metadata_gids: HashMap<String, PathBuf> = HashMap::new();
+        let mut inspect_gid: Option<String> = None;
         let mut global_history = SpeedRingBuffer::new();
         let mut speed_limit = initial_limit;
         let mut sleep_lock = SleepLock::new();
@@ -130,6 +141,25 @@ pub fn spawn_poller(
                             item.updated_at = Utc::now();
                         }
                     }
+                    PollerCommand::SetPieceOrder { id, order, queue } => {
+                        if let Some(item) = by_id.get_mut(&id) {
+                            item.piece_order = order;
+                            if !queue.is_empty() {
+                                item.sequential_queue = queue;
+                            }
+                            item.updated_at = Utc::now();
+                        }
+                    }
+                    PollerCommand::TrackMetadata { gid, meta_dir } => {
+                        metadata_gids.insert(gid, meta_dir);
+                    }
+                    PollerCommand::UntrackMetadata { gid } => {
+                        metadata_gids.remove(&gid);
+                        removed_gids.insert(gid);
+                    }
+                    PollerCommand::SetInspectGid(gid) => {
+                        inspect_gid = gid;
+                    }
                     PollerCommand::SetSpeedLimit(limit) => {
                         speed_limit = limit;
                     }
@@ -176,6 +206,41 @@ pub fn spawn_poller(
                     if gid.is_empty() || removed_gids.contains(gid) {
                         continue;
                     }
+                    // Handle temporary magnet metadata fetches without polluting download history.
+                    if let Some(meta_dir) = metadata_gids.get(gid).cloned() {
+                        let status_s = raw.get("status").and_then(Value::as_str).unwrap_or_default();
+                        if status_s == "complete" {
+                            metadata_gids.remove(gid);
+                            removed_gids.insert(gid.to_string());
+                            let info_hash = raw
+                                .get("infoHash")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let _ = event_tx
+                                .send(EngineEvent::MetadataReady {
+                                    gid: gid.to_string(),
+                                    info_hash,
+                                    meta_dir,
+                                })
+                                .await;
+                        } else if status_s == "error" || status_s == "removed" {
+                            metadata_gids.remove(gid);
+                            removed_gids.insert(gid.to_string());
+                            let reason = raw
+                                .get("errorMessage")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Failed to fetch magnet metadata")
+                                .to_string();
+                            let _ = event_tx
+                                .send(EngineEvent::MetadataFailed {
+                                    gid: gid.to_string(),
+                                    reason,
+                                })
+                                .await;
+                        }
+                        continue;
+                    }
                     let prev_status = by_id
                         .values()
                         .find(|d| d.gid.as_deref() == Some(gid))
@@ -205,6 +270,46 @@ pub fn spawn_poller(
             } else {
                 // Keep UI aware of last-known version while reconnecting.
                 let _ = &version;
+            }
+
+            // Advance SequentialFiles rolling queues every ~1.75 s (5 * 350 ms).
+            if tick % 5 == 0 {
+                let seq_targets: Vec<(String, Vec<usize>)> = by_id
+                    .values()
+                    .filter(|i| {
+                        i.is_torrent
+                            && i.status == DownloadStatus::Active
+                            && i.piece_order == PieceOrder::SequentialFiles
+                            && !i.sequential_queue.is_empty()
+                    })
+                    .filter_map(|i| i.gid.clone().map(|g| (g, i.sequential_queue.clone())))
+                    .collect();
+                for (gid, queue) in seq_targets {
+                    if let Ok(raw_files) = client.get_files(&gid).await {
+                        let parsed = parse_files_json(&raw_files);
+                        if let Some(next_sel) = next_sequential_selection(&parsed, &queue) {
+                            let _ = client.set_selected_files(&gid, &next_sel).await;
+                        }
+                    }
+                }
+            }
+
+            // On-demand Inspector detail polling (~1 s) strictly for the selected download.
+            if tick % 3 == 0
+                && let Some(gid) = inspect_gid.clone()
+                && !gid.is_empty()
+            {
+                let raw_files = client.get_files(&gid).await.unwrap_or_default();
+                let raw_peers = client.get_peers(&gid).await.unwrap_or_default();
+                let raw_servers = client.get_servers(&gid).await.unwrap_or_default();
+                let raw_status = client.tell_status(&gid).await.unwrap_or(Value::Null);
+                let detail = InspectorDetail {
+                    gid,
+                    files: parse_files_json(&raw_files),
+                    peers: parse_peers_json(&raw_peers),
+                    trackers: parse_trackers_json(&raw_status, &raw_servers),
+                };
+                let _ = detail_tx.try_send(detail);
             }
 
             // Refresh drive free space & completed-file existence every ~5 seconds (15 * 350 ms).

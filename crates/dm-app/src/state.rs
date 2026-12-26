@@ -8,9 +8,9 @@ use crossbeam_channel::Receiver;
 use dm_bridge::BridgeCommand;
 use dm_core::{
     AddDownloadRequest, AppSettings, DownloadItem, DownloadStatus, EngineSnapshot, FileCategory,
-    HotSwapRequest, Locale, LookColors, LookConfig, QueueFilter, SpeedLimit, Strings,
-    TorrentCategory, TorrentSearchResult, TorrentSort, TorrentTree, WindowMaterial,
-    sort_search_results,
+    HotSwapRequest, InspectorDetail, Locale, LookColors, LookConfig, PieceOrder, QueueFilter,
+    SpeedLimit, Strings, TorrentCategory, TorrentSearchResult, TorrentSort, TorrentTree,
+    WindowMaterial, merge_unique_results, sort_search_results,
 };
 
 use crate::engine::{EngineCommand, EngineHandle};
@@ -29,8 +29,40 @@ pub struct TorrentPreview {
 #[derive(Clone, Debug)]
 pub struct TorrentSearchOutcome {
     pub query: String,
+    pub page: usize,
+    pub append: bool,
+    pub has_more: bool,
     pub results: Vec<TorrentSearchResult>,
     pub error: Option<String>,
+}
+
+/// Live magnet metadata fetch progress updates returned from the background engine.
+#[derive(Clone, Debug)]
+pub enum MagnetEvent {
+    Started { gid: String },
+    Failed { reason: String },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InspectorTab {
+    #[default]
+    Overview,
+    Files,
+    Peers,
+    Trackers,
+}
+
+impl InspectorTab {
+    pub const ALL: [Self; 4] = [Self::Overview, Self::Files, Self::Peers, Self::Trackers];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Files => "Files",
+            Self::Peers => "Peers",
+            Self::Trackers => "Trackers",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +80,7 @@ pub enum OptionsTab {
     #[default]
     General,
     Connection,
+    BitTorrent,
     PostProcess,
     Interface,
     Integration,
@@ -59,7 +92,17 @@ pub enum ActiveModal {
     CommandPalette { error: Option<String> },
     AddUrl { shrink_in_place: bool, verify_sha256: bool, error: Option<String> },
     HotSwap { id: String, name: String, error: Option<String> },
-    TorrentPicker { name: String, base64: String, tree: TorrentTree, error: Option<String> },
+    TorrentPicker {
+        name: String,
+        base64: String,
+        tree: TorrentTree,
+        piece_order: PieceOrder,
+        error: Option<String>,
+    },
+    FetchingMagnet {
+        gid: Option<String>,
+        magnet: String,
+    },
     TorrentSearch,
     Options { tab: OptionsTab },
     Shortcuts,
@@ -79,11 +122,16 @@ pub struct AppState {
     pub search_query: String,
     pub selected_id: Option<String>,
     pub inspector_open: bool,
+    pub inspector_tab: InspectorTab,
+    pub detail: Option<InspectorDetail>,
     pub open_menu: Option<MenuId>,
     pub modal: ActiveModal,
     pub tor_category: TorrentCategory,
     pub tor_sort: TorrentSort,
     pub tor_loading: bool,
+    pub tor_loading_more: bool,
+    pub tor_page: usize,
+    pub tor_has_more: bool,
     pub tor_results: Vec<TorrentSearchResult>,
     pub tor_error: Option<String>,
     pub tor_last_query: String,
@@ -94,6 +142,8 @@ pub struct AppState {
     pub look_rx: Receiver<LookConfig>,
     pub torrent_rx: Receiver<TorrentPreview>,
     pub torrent_search_rx: Receiver<TorrentSearchOutcome>,
+    pub detail_rx: Receiver<InspectorDetail>,
+    pub magnet_rx: Receiver<MagnetEvent>,
 }
 
 impl AppState {
@@ -109,6 +159,8 @@ impl AppState {
         look_rx: Receiver<LookConfig>,
         torrent_rx: Receiver<TorrentPreview>,
         torrent_search_rx: Receiver<TorrentSearchOutcome>,
+        detail_rx: Receiver<InspectorDetail>,
+        magnet_rx: Receiver<MagnetEvent>,
         engine: EngineHandle,
     ) -> Self {
         let mut effective = look.clone();
@@ -132,11 +184,16 @@ impl AppState {
             search_query: String::new(),
             selected_id: None,
             inspector_open: true,
+            inspector_tab: InspectorTab::Overview,
+            detail: None,
             open_menu: None,
             modal: ActiveModal::None,
             tor_category: TorrentCategory::All,
             tor_sort: TorrentSort::Relevance,
             tor_loading: false,
+            tor_loading_more: false,
+            tor_page: 1,
+            tor_has_more: false,
             tor_results: Vec::new(),
             tor_error: None,
             tor_last_query: String::new(),
@@ -147,6 +204,8 @@ impl AppState {
             look_rx,
             torrent_rx,
             torrent_search_rx,
+            detail_rx,
+            magnet_rx,
         }
     }
 
@@ -243,14 +302,58 @@ impl AppState {
     pub fn trigger_torrent_search(&mut self, query: String) {
         let q = query.trim().to_string();
         self.tor_last_query = q.clone();
+        self.tor_page = 1;
+        self.tor_has_more = false;
         self.tor_loading = true;
+        self.tor_loading_more = false;
         self.tor_error = None;
         self.engine.send(EngineCommand::SearchTorrents {
             query: q,
             category: self.tor_category,
+            page: 1,
+            append: false,
             torznab_url: self.settings.torznab_url.clone(),
             torznab_api_key: self.settings.torznab_api_key.clone(),
         });
+    }
+
+    pub fn load_more_torrents(&mut self) {
+        if self.tor_loading || self.tor_loading_more || !self.tor_has_more {
+            return;
+        }
+        let next_page = self.tor_page + 1;
+        self.tor_loading_more = true;
+        self.engine.send(EngineCommand::SearchTorrents {
+            query: self.tor_last_query.clone(),
+            category: self.tor_category,
+            page: next_page,
+            append: true,
+            torznab_url: self.settings.torznab_url.clone(),
+            torznab_api_key: self.settings.torznab_api_key.clone(),
+        });
+    }
+
+    pub fn apply_search_outcome(&mut self, outcome: TorrentSearchOutcome) {
+        self.tor_loading = false;
+        self.tor_loading_more = false;
+        self.tor_error = outcome.error;
+        self.tor_page = outcome.page.max(1);
+        self.tor_has_more = outcome.has_more;
+        if outcome.append {
+            merge_unique_results(&mut self.tor_results, outcome.results);
+        } else {
+            self.tor_results = outcome.results;
+        }
+        sort_search_results(&mut self.tor_results, self.tor_sort);
+    }
+
+    pub fn sync_inspect_gid(&self) {
+        let gid = if self.inspector_open {
+            self.selected_item().and_then(|i| i.gid.clone())
+        } else {
+            None
+        };
+        self.engine.send(EngineCommand::SetInspectGid(gid));
     }
 
     pub fn set_torrent_sort(&mut self, sort: TorrentSort) {
@@ -271,6 +374,15 @@ impl AppState {
             self.engine
                 .send(EngineCommand::InspectTorrent(PathBuf::from(trimmed)));
             self.modal = ActiveModal::None;
+            return true;
+        }
+        if trimmed.to_ascii_lowercase().starts_with("magnet:?") && self.settings.pick_magnet_files {
+            self.engine
+                .send(EngineCommand::FetchMagnetMetadata { magnet: trimmed.clone() });
+            self.modal = ActiveModal::FetchingMagnet {
+                gid: None,
+                magnet: trimmed,
+            };
             return true;
         }
         if !dm_core::is_supported_url(&trimmed) {

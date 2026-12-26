@@ -2,6 +2,7 @@
 //! `Input`/`InputState` fields, Fluent tooltips) with an **IDM-style Menu Bar, Action Toolbar,
 //! and 5-tab Options Dialog**, plus molten multi-segment bars, global speed skyline, and 64-bucket heatmap.
 
+pub mod inspector_tabs;
 pub mod menus;
 pub mod modals;
 pub mod torrent_search;
@@ -12,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use dm_bridge::BridgeCommand;
 use dm_core::{
-    AppSettings, DownloadStatus, EngineHealth, FileCategory, MotionPreset, QueueFilter, Spring,
-    format_bytes, format_speed, short_source_label,
+    AppSettings, DownloadStatus, EngineHealth, FileCategory, MotionPreset, PieceOrder, QueueFilter,
+    Spring, format_bytes, format_speed, short_source_label,
 };
 use dm_win32::{ActiveMaterial, BackdropController, TaskbarState, set_taskbar_progress};
 use gpui::prelude::FluentBuilder as _;
@@ -27,8 +28,11 @@ use rf_ui::title_bar::{Labels as TitleLabels, Surface as TitleSurface, TitleBar}
 use rf_ui::{Icon, IconName};
 
 use crate::engine::EngineCommand;
-use crate::state::{ActiveModal, AppState, OptionsTab};
+use crate::state::{ActiveModal, AppState, InspectorTab, MagnetEvent, OptionsTab};
 use crate::theme::ThemePalette;
+use crate::ui::inspector_tabs::{
+    render_files_tab, render_inspector_tab_strip, render_peers_tab, render_trackers_tab,
+};
 use crate::ui::menus::{render_menu_bar, render_menu_dropdown};
 use crate::ui::modals::{TorrentSearchSnapshot, render_modal};
 use crate::ui::widgets::{
@@ -85,6 +89,9 @@ pub struct InputBundle {
     pub tor_query: Entity<InputState>,
     pub opt_torznab_url: Entity<InputState>,
     pub opt_torznab_key: Entity<InputState>,
+    pub opt_bt_port: Entity<InputState>,
+    pub opt_bt_trackers: Entity<InputState>,
+    pub insp_tracker: Entity<InputState>,
 }
 
 impl InputBundle {
@@ -110,11 +117,15 @@ impl InputBundle {
         let proxy = cfg.proxy_url.clone();
         let tz_url = cfg.torznab_url.clone();
         let tz_key = cfg.torznab_api_key.clone();
+        let bt_port = cfg.bt_listen_port.clone();
+        let bt_trk = cfg.bt_extra_trackers.clone();
         self.opt_dir.update(cx, |inp, cx| inp.set_value(dir, window, cx));
         self.opt_ua.update(cx, |inp, cx| inp.set_value(ua, window, cx));
         self.opt_proxy.update(cx, |inp, cx| inp.set_value(proxy, window, cx));
         self.opt_torznab_url.update(cx, |inp, cx| inp.set_value(tz_url, window, cx));
         self.opt_torznab_key.update(cx, |inp, cx| inp.set_value(tz_key, window, cx));
+        self.opt_bt_port.update(cx, |inp, cx| inp.set_value(bt_port, window, cx));
+        self.opt_bt_trackers.update(cx, |inp, cx| inp.set_value(bt_trk, window, cx));
     }
 }
 
@@ -167,6 +178,9 @@ impl SlipstreamWindow {
             tor_query: cx.new(|cx| InputState::new(window, cx).placeholder("Search audio, video, ebooks, software, games…")),
             opt_torznab_url: cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:9117/api/v2.0/indexers/all/results/torznab")),
             opt_torznab_key: cx.new(|cx| InputState::new(window, cx).placeholder("Torznab API key (optional)")),
+            opt_bt_port: cx.new(|cx| InputState::new(window, cx).placeholder("6881-6999")),
+            opt_bt_trackers: cx.new(|cx| InputState::new(window, cx).placeholder("udp://tracker.example:6969/announce,…")),
+            insp_tracker: cx.new(|cx| InputState::new(window, cx).placeholder("udp://tracker.example:6969/announce")),
         };
 
         if let Some(url) = initial_add_url.filter(|u| !u.is_empty()) {
@@ -331,17 +345,35 @@ impl SlipstreamWindow {
                                 name: preview.name,
                                 base64: preview.base64,
                                 tree: preview.tree,
+                                piece_order: st.settings.default_piece_order,
                                 error: None,
                             };
                         }
                         changed = true;
                     }
                     while let Ok(outcome) = st.torrent_search_rx.try_recv() {
-                        st.tor_loading = false;
-                        st.tor_error = outcome.error;
-                        let mut list = outcome.results;
-                        dm_core::sort_search_results(&mut list, st.tor_sort);
-                        st.tor_results = list;
+                        st.apply_search_outcome(outcome);
+                        changed = true;
+                    }
+                    while let Ok(detail) = st.detail_rx.try_recv() {
+                        st.detail = Some(detail);
+                        changed = true;
+                    }
+                    while let Ok(ev) = st.magnet_rx.try_recv() {
+                        match ev {
+                            MagnetEvent::Started { gid } => {
+                                if let ActiveModal::FetchingMagnet { gid: slot, .. } = &mut st.modal {
+                                    *slot = Some(gid);
+                                }
+                            }
+                            MagnetEvent::Failed { reason } => {
+                                st.modal = ActiveModal::AddUrl {
+                                    shrink_in_place: st.settings.default_shrink_in_place,
+                                    verify_sha256: st.settings.default_verify_sha256,
+                                    error: Some(reason),
+                                };
+                            }
+                        }
                         changed = true;
                     }
                 });
@@ -460,6 +492,7 @@ impl SlipstreamWindow {
         if key == "space" && !ctrl && !alt {
             self.state.update(cx, |st, cx| {
                 st.inspector_open = !st.inspector_open;
+                st.sync_inspect_gid();
                 cx.notify();
             });
             cx.stop_propagation();
@@ -510,6 +543,8 @@ impl Render for SlipstreamWindow {
         let snapshot = st.snapshot.clone();
         let (all_n, active_n, paused_n, done_n, failed_n) = snapshot.counts();
         let inspector_open = st.inspector_open;
+        let inspector_tab = st.inspector_tab;
+        let detail_snap = st.detail.clone();
         let queue_filter = st.queue_filter;
         let category_filter = st.category_filter;
         let linked = st.linked_to_rustyfiles;
@@ -522,6 +557,8 @@ impl Render for SlipstreamWindow {
             category: st.tor_category,
             sort: st.tor_sort,
             loading: st.tor_loading,
+            loading_more: st.tor_loading_more,
+            has_more: st.tor_has_more,
             error: st.tor_error.clone(),
             has_torznab: !cfg.torznab_url.trim().is_empty(),
         };
@@ -711,7 +748,11 @@ impl Render for SlipstreamWindow {
                     });
                 }))
                 .child(toolbar_btn("tb-insp", IconName::PanelRight, None, "Toggle Inspector (Space)", inspector_open, true, &p, move |_, _, cx| {
-                    st_insp.update(cx, |st, cx| { st.inspector_open = !st.inspector_open; cx.notify(); });
+                    st_insp.update(cx, |st, cx| {
+                        st.inspector_open = !st.inspector_open;
+                        st.sync_inspect_gid();
+                        cx.notify();
+                    });
                 }))
         });
 
@@ -918,6 +959,7 @@ impl Render for SlipstreamWindow {
                                 .on_click(move |ev, _, cx| {
                                     st_click.update(cx, |st, cx| {
                                         st.selected_id = Some(row_id.clone());
+                                        st.sync_inspect_gid();
                                         if is_done && !is_missing && ev.click_count() >= 2 {
                                             st.engine.send(EngineCommand::OpenFile(dbl_open_path.clone()));
                                         }
@@ -1106,11 +1148,69 @@ impl Render for SlipstreamWindow {
                 let it_rm_id = item.id.clone();
                 let it_rm_gid = item.gid.clone();
                 let f_swap = self.inputs.clone();
+                let sel_gid = item.gid.clone().unwrap_or_default();
 
                 panel = panel
                     .child(div().truncate().text_size(px(p.px_scaled(13.5))).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(item.name.clone()))
+                    .child(render_inspector_tab_strip(inspector_tab, &p, self.state.clone()));
+
+                if inspector_tab != InspectorTab::Overview && !sel_gid.is_empty() {
+                    let tab_body = match inspector_tab {
+                        InspectorTab::Files => render_files_tab(
+                            detail_snap.as_ref(),
+                            &sel_gid,
+                            &p,
+                            self.state.clone(),
+                        ),
+                        InspectorTab::Peers => {
+                            render_peers_tab(detail_snap.as_ref(), &sel_gid, &p)
+                        }
+                        InspectorTab::Trackers => render_trackers_tab(
+                            detail_snap.as_ref(),
+                            &sel_gid,
+                            &p,
+                            self.state.clone(),
+                            self.inputs.clone(),
+                        ),
+                        InspectorTab::Overview => unreachable!(),
+                    };
+                    panel = panel.child(tab_body);
+                } else {
+                    panel = panel
                     .child(div().truncate().text_size(px(p.px_scaled(11.0))).text_color(p.text_tertiary).child(short_source_label(&item.url, 46)))
                     .child(div().text_size(px(p.px_scaled(11.5))).text_color(p.text_secondary).child(format!("{} / {} • {} CN", format_bytes(item.completed_bytes), format_bytes(item.total_bytes), item.max_connections)))
+                    .when(item.is_torrent && item.gid.is_some(), |el| {
+                        let po_id = item.id.clone();
+                        let po_gid = sel_gid.clone();
+                        let po_queue = item.sequential_queue.clone();
+                        let cur_po = item.piece_order;
+                        el.child(
+                            h_flex().gap(px(4.0)).children(PieceOrder::ALL.into_iter().map(|mode| {
+                                let id = po_id.clone();
+                                let g = po_gid.clone();
+                                let q = po_queue.clone();
+                                let s = self.state.clone();
+                                crate::ui::widgets::choice_chip(
+                                    format!("insp-po-{}", mode.label()),
+                                    match mode {
+                                        PieceOrder::SwarmRandom => "Random",
+                                        PieceOrder::SequentialPreview => "Seq Prev",
+                                        PieceOrder::SequentialFiles => "Seq Files",
+                                    },
+                                    cur_po == mode,
+                                    &p,
+                                    move |_, _, cx| {
+                                        s.read(cx).engine.send(EngineCommand::SetPieceOrder {
+                                            id: id.clone(),
+                                            gid: g.clone(),
+                                            piece_order: mode,
+                                            sequential_queue: q.clone(),
+                                        });
+                                    },
+                                )
+                            })),
+                        )
+                    })
                     .when(item.sha256_verified == Some(true), |el| {
                         el.child(h_flex().gap(px(5.0)).text_size(px(11.5)).text_color(p.success).child(Icon::new(IconName::ShieldCheck).size(px(14.0)).text_color(p.success)).child("SHA-256 Verified"))
                     })
@@ -1202,6 +1302,7 @@ impl Render for SlipstreamWindow {
                                 });
                             }))),
                     );
+                }
             } else {
                 panel = panel.child(div().text_size(px(p.px_scaled(12.0))).text_color(p.text_tertiary).child("Select a download to inspect live chunks and speed."));
             }

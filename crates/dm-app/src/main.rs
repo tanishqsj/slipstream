@@ -156,6 +156,8 @@ fn main() {
     let (look_tx, look_rx) = crossbeam_channel::bounded(8);
     let (torrent_tx, torrent_rx) = crossbeam_channel::bounded(8);
     let (torrent_search_tx, torrent_search_rx) = crossbeam_channel::bounded(8);
+    let (detail_tx, detail_rx) = crossbeam_channel::bounded(8);
+    let (magnet_tx, magnet_rx) = crossbeam_channel::bounded(8);
     let stream_info = std::sync::Arc::new(std::sync::Mutex::new(None));
 
     let _look_watcher = look_path
@@ -171,6 +173,8 @@ fn main() {
         bridge_tx,
         torrent_tx,
         torrent_search_tx,
+        detail_tx,
+        magnet_tx,
     );
 
     if let Some(torrent_path) = initial_torrent {
@@ -201,6 +205,8 @@ fn main() {
                     look_rx.clone(),
                     torrent_rx.clone(),
                     torrent_search_rx.clone(),
+                    detail_rx.clone(),
+                    magnet_rx.clone(),
                     engine.clone(),
                 );
                 if open_settings {

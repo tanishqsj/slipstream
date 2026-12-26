@@ -146,8 +146,14 @@ fn hex_upper(n: u8) -> char {
 }
 
 /// Builds the public Internet Archive JSON search URL filtered to items with `.torrent` archives.
-pub fn build_archive_org_search_url(query: &str, category: TorrentCategory, rows: usize) -> String {
+pub fn build_archive_org_search_url(
+    query: &str,
+    category: TorrentCategory,
+    rows: usize,
+    page: usize,
+) -> String {
     let trimmed = query.trim();
+    let page = page.max(1);
     let q = if trimmed.is_empty() {
         format!("{} AND format:\"Archive BitTorrent\"", category.archive_org_clause())
     } else {
@@ -168,7 +174,7 @@ pub fn build_archive_org_search_url(query: &str, category: TorrentCategory, rows
         ""
     };
     format!(
-        "https://archive.org/advancedsearch.php?q={}{sort_param}&fl[]=identifier&fl[]=title&fl[]=mediatype&fl[]=item_size&fl[]=creator&fl[]=downloads&output=json&rows={rows}&page=1",
+        "https://archive.org/advancedsearch.php?q={}{sort_param}&fl[]=identifier&fl[]=title&fl[]=mediatype&fl[]=item_size&fl[]=creator&fl[]=downloads&output=json&rows={rows}&page={page}",
         url_encode(&q)
     )
 }
@@ -256,6 +262,8 @@ pub fn build_torznab_search_url(
     api_key: &str,
     query: &str,
     category: TorrentCategory,
+    offset: usize,
+    limit: usize,
 ) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     let endpoint = if trimmed.contains("t=") || trimmed.ends_with("/api") {
@@ -264,7 +272,7 @@ pub fn build_torznab_search_url(
         format!("{trimmed}/api")
     };
     let sep = if endpoint.contains('?') { '&' } else { '?' };
-    let mut url = format!("{endpoint}{sep}t=search&q={}", url_encode(query.trim()));
+    let mut url = format!("{endpoint}{sep}t=search&q={}&limit={limit}&offset={offset}", url_encode(query.trim()));
     let cats = category.torznab_cats();
     if !cats.is_empty() {
         url.push_str("&cat=");
@@ -276,6 +284,23 @@ pub fn build_torznab_search_url(
         url.push_str(&url_encode(key));
     }
     url
+}
+
+/// Appends new search results while skipping duplicates already present by `download_url`.
+pub fn merge_unique_results(
+    existing: &mut Vec<TorrentSearchResult>,
+    incoming: Vec<TorrentSearchResult>,
+) -> usize {
+    let mut seen: std::collections::HashSet<String> =
+        existing.iter().map(|r| r.download_url.clone()).collect();
+    let mut added = 0usize;
+    for item in incoming {
+        if seen.insert(item.download_url.clone()) {
+            existing.push(item);
+            added += 1;
+        }
+    }
+    added
 }
 
 /// Parses Torznab RSS 2.0 XML `<item>` entries without pulling in an external XML crate.
@@ -459,9 +484,10 @@ mod tests {
 
     #[test]
     fn builds_and_parses_archive_org_json() {
-        let url = build_archive_org_search_url("ubuntu linux", TorrentCategory::Software, 40);
+        let url = build_archive_org_search_url("ubuntu linux", TorrentCategory::Software, 40, 2);
         assert!(url.contains("archive.org/advancedsearch.php"));
         assert!(url.contains("mediatype%3Asoftware"));
+        assert!(url.contains("&page=2"));
 
         let sample = r#"{
             "response": {
@@ -529,7 +555,44 @@ mod tests {
 
     #[test]
     fn builds_torznab_url_cleanly() {
-        let u = build_torznab_search_url("http://127.0.0.1:9117/", "secret", "linux iso", TorrentCategory::Software);
-        assert_eq!(u, "http://127.0.0.1:9117/api?t=search&q=linux+iso&cat=4000&apikey=secret");
+        let u = build_torznab_search_url("http://127.0.0.1:9117/", "secret", "linux iso", TorrentCategory::Software, 40, 40);
+        assert_eq!(u, "http://127.0.0.1:9117/api?t=search&q=linux+iso&limit=40&offset=40&cat=4000&apikey=secret");
+    }
+
+    #[test]
+    fn deduplicates_paginated_results() {
+        let mk = |u: &str| TorrentSearchResult {
+            title: u.to_string(),
+            category: TorrentCategory::Video,
+            source: "Internet Archive".into(),
+            size_bytes: 100,
+            seeders: None,
+            leechers: None,
+            creator: None,
+            download_url: u.to_string(),
+            is_magnet: false,
+        };
+        let mut base = vec![mk("a"), mk("b")];
+        let added = merge_unique_results(&mut base, vec![mk("b"), mk("c")]);
+        assert_eq!(added, 1);
+        assert_eq!(base.len(), 3);
+    }
+
+    #[test]
+    fn sequential_piece_order_and_queue_progression() {
+        use crate::models::{PieceOrder, TorrentFileEntry, decode_peer_id, peer_progress_from_bitfield, next_sequential_selection};
+        assert_eq!(PieceOrder::SwarmRandom.aria2_prioritize_value(16), None);
+        assert_eq!(
+            PieceOrder::SequentialPreview.aria2_prioritize_value(16).as_deref(),
+            Some("head=16M,tail=4M")
+        );
+        let files = vec![
+            TorrentFileEntry { index: 1, path: "ep1.mkv".into(), length: 100, completed: 100, selected: true },
+            TorrentFileEntry { index: 2, path: "ep2.mkv".into(), length: 100, completed: 10, selected: false },
+            TorrentFileEntry { index: 3, path: "ep3.mkv".into(), length: 100, completed: 0, selected: false },
+        ];
+        assert_eq!(next_sequential_selection(&files, &[1, 2, 3]).as_deref(), Some("1,2"));
+        assert!((peer_progress_from_bitfield("f0") - 0.5).abs() < 0.01);
+        assert_eq!(decode_peer_id("-qB4650-xyz"), "qB4650");
     }
 }

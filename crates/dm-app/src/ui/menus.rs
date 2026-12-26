@@ -379,6 +379,7 @@ fn view_menu(p: &ThemePalette, state: Entity<AppState>, cfg: &AppSettings, inspe
         .child(menu_item("v-insp", "Show inspector", None, Some("Space"), Some(inspector_open), p, move |_, _, cx| {
             s3.update(cx, |st, cx| {
                 st.inspector_open = !st.inspector_open;
+                st.sync_inspect_gid();
                 cx.notify();
             });
         }))

@@ -10,25 +10,34 @@ use dm_aria2::{Aria2Client, Aria2Config, Aria2Supervisor, EngineEvent, PollerCom
 use dm_bridge::{BridgeCommand, start_bridge};
 use dm_core::{
     AddDownloadRequest, AppSettings, DownloadItem, DownloadStatus, EngineHealth, EngineSnapshot,
-    HotSwapRequest, PostProcessOptions, SpeedLimit, TorrentCategory, TorrentTree, base64_encode,
-    build_archive_org_search_url, build_torznab_search_url, classify_category, extract_filename,
-    is_supported_url, parse_archive_org_response, parse_torrent_metadata, parse_torznab_rss,
+    HotSwapRequest, InspectorDetail, PieceOrder, PostProcessOptions, SpeedLimit, TorrentCategory,
+    TorrentTree, base64_encode, build_archive_org_search_url, build_torznab_search_url,
+    classify_category, extract_filename, is_supported_url, parse_archive_org_response,
+    parse_torrent_metadata, parse_torznab_rss,
 };
 use dm_storage::Storage;
 use dm_win32::toast::{DEFAULT_APP_ID, show_toast};
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use crate::state::{TorrentPreview, TorrentSearchOutcome};
+use crate::state::{MagnetEvent, TorrentPreview, TorrentSearchOutcome};
 
 /// Commands emitted from GPUI actions to the background runtime (never blocking the UI thread).
 #[derive(Clone, Debug)]
 pub enum EngineCommand {
     AddDownload(AddDownloadRequest),
     InspectTorrent(PathBuf),
+    FetchMagnetMetadata {
+        magnet: String,
+    },
+    CancelMagnetMetadata {
+        gid: Option<String>,
+    },
     SearchTorrents {
         query: String,
         category: TorrentCategory,
+        page: usize,
+        append: bool,
         torznab_url: String,
         torznab_api_key: String,
     },
@@ -41,8 +50,24 @@ pub enum EngineCommand {
         name: String,
         dir: PathBuf,
         select_file: Option<String>,
-        prioritize_head: bool,
+        piece_order: PieceOrder,
+        sequential_queue: Vec<usize>,
     },
+    SetPieceOrder {
+        id: String,
+        gid: String,
+        piece_order: PieceOrder,
+        sequential_queue: Vec<usize>,
+    },
+    UpdateSelectedFiles {
+        gid: String,
+        select_file: String,
+    },
+    AddTrackers {
+        gid: String,
+        trackers: String,
+    },
+    SetInspectGid(Option<String>),
     Pause { id: String, gid: Option<String> },
     Resume { id: String, gid: Option<String> },
     StopSeeding { gid: String },
@@ -106,6 +131,8 @@ impl EngineHandle {
         bridge_tx: Sender<BridgeCommand>,
         torrent_tx: Sender<TorrentPreview>,
         torrent_search_tx: Sender<TorrentSearchOutcome>,
+        detail_tx: Sender<InspectorDetail>,
+        magnet_tx: Sender<MagnetEvent>,
     ) -> Self {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<EngineCommand>(128);
         let cmd_tx_self = cmd_tx.clone();
@@ -163,6 +190,18 @@ impl EngineHandle {
                                 cfg.proxy_url = initial_settings.proxy_url.clone();
                                 cfg.seed_ratio = initial_settings.seed_ratio.clone();
                                 cfg.seed_time_mins = initial_settings.seed_time_mins;
+                                cfg.upload_limit_bps = initial_settings.upload_limit_bps;
+                                cfg.per_torrent_upload_limit_bps =
+                                    initial_settings.per_torrent_upload_limit_bps;
+                                cfg.bt_enable_dht = initial_settings.bt_enable_dht;
+                                cfg.bt_enable_dht6 = initial_settings.bt_enable_dht6;
+                                cfg.bt_enable_pex = initial_settings.bt_enable_pex;
+                                cfg.bt_encryption = initial_settings.bt_encryption;
+                                cfg.bt_listen_port = initial_settings.bt_listen_port.clone();
+                                cfg.bt_dht_listen_port = initial_settings.bt_dht_listen_port.clone();
+                                cfg.bt_extra_trackers = initial_settings.bt_extra_trackers.clone();
+                                cfg.bt_exclude_trackers =
+                                    initial_settings.bt_exclude_trackers.clone();
                                 let port = cfg.rpc_port;
                                 let rpc_url = cfg.rpc_url();
                                 let ws_url = cfg.ws_url();
@@ -216,6 +255,12 @@ impl EngineHandle {
                                 initial_settings.seed_time_mins,
                             )
                             .await;
+                        let _ = c
+                            .set_global_upload_limits(
+                                initial_settings.upload_limit_bps,
+                                initial_settings.per_torrent_upload_limit_bps,
+                            )
+                            .await;
                     }
 
                     let (event_tx, mut event_rx) = mpsc::channel::<EngineEvent>(64);
@@ -227,6 +272,7 @@ impl EngineHandle {
                             initial_items.clone(),
                             initial_limit,
                             snapshot_tx.clone(),
+                            detail_tx.clone(),
                             event_tx,
                         )
                     });
@@ -237,10 +283,46 @@ impl EngineHandle {
                     let storage_ev = storage.clone();
                     let data_dir_ev = data_dir.clone();
                     let toasts_ev = toasts_enabled.clone();
+                    let client_ev = client.clone();
+                    let torrent_tx_ev = torrent_tx.clone();
+                    let magnet_tx_ev = magnet_tx.clone();
                     let rt_handle = tokio::runtime::Handle::current();
                     tokio::spawn(async move {
                         while let Some(ev) = event_rx.recv().await {
                             match ev {
+                                EngineEvent::MetadataReady {
+                                    gid,
+                                    info_hash,
+                                    meta_dir,
+                                } => {
+                                    if let Some(c) = &client_ev {
+                                        let _ = c.remove_download_result(&gid).await;
+                                    }
+                                    let tx_p = torrent_tx_ev.clone();
+                                    let tx_m = magnet_tx_ev.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        let res = read_saved_metadata_torrent(&meta_dir, &info_hash);
+                                        match res {
+                                            Ok((name, bytes, tree)) => {
+                                                let _ = tx_p.try_send(TorrentPreview {
+                                                    name,
+                                                    base64: base64_encode(&bytes),
+                                                    tree,
+                                                    error: None,
+                                                });
+                                            }
+                                            Err(reason) => {
+                                                let _ = tx_m.try_send(MagnetEvent::Failed { reason });
+                                            }
+                                        }
+                                    });
+                                }
+                                EngineEvent::MetadataFailed { gid, reason } => {
+                                    if let Some(c) = &client_ev {
+                                        let _ = c.remove_download_result(&gid).await;
+                                    }
+                                    let _ = magnet_tx_ev.try_send(MagnetEvent::Failed { reason });
+                                }
                                 EngineEvent::Completed(item) => {
                                     if let Some(s) = &storage_ev {
                                         let _ = s.upsert_download(&item).await;
@@ -293,6 +375,8 @@ impl EngineHandle {
                     let mut current_max_conn = initial_settings.max_connections_per_server.clamp(1, 16);
                     let mut current_ua = initial_settings.user_agent.clone();
                     let mut sort_by_type = initial_settings.sort_by_type_folders;
+                    let mut current_head_mb = initial_settings.sequential_head_mb;
+                    let mut current_pick_magnet = initial_settings.pick_magnet_files;
 
                     while let Some(cmd) = cmd_rx.recv().await {
                         match cmd {
@@ -352,6 +436,8 @@ impl EngineHandle {
                             EngineCommand::SearchTorrents {
                                 query,
                                 category,
+                                page,
+                                append,
                                 torznab_url,
                                 torznab_api_key,
                             } => {
@@ -360,6 +446,8 @@ impl EngineHandle {
                                     let outcome = run_torrent_search(
                                         query,
                                         category,
+                                        page,
+                                        append,
                                         torznab_url,
                                         torznab_api_key,
                                     )
@@ -367,20 +455,63 @@ impl EngineHandle {
                                     let _ = tx.try_send(outcome);
                                 });
                             }
+                            EngineCommand::FetchMagnetMetadata { magnet } => {
+                                if let Some(c) = &client {
+                                    let meta_dir = data_dir.join("metadata-cache");
+                                    match c.add_magnet_metadata(&magnet, &meta_dir).await {
+                                        Ok(gid) => {
+                                            if let Some(p) = &poller {
+                                                p.send_cmd(PollerCommand::TrackMetadata {
+                                                    gid: gid.clone(),
+                                                    meta_dir,
+                                                });
+                                            }
+                                            let _ = magnet_tx.try_send(MagnetEvent::Started { gid });
+                                        }
+                                        Err(e) => {
+                                            let _ = magnet_tx.try_send(MagnetEvent::Failed {
+                                                reason: e.to_string(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            EngineCommand::CancelMagnetMetadata { gid } => {
+                                if let Some(g) = gid {
+                                    if let Some(p) = &poller {
+                                        p.send_cmd(PollerCommand::UntrackMetadata {
+                                            gid: g.clone(),
+                                        });
+                                    }
+                                    if let Some(c) = &client {
+                                        let _ = c.force_remove(&g).await;
+                                        let _ = c.remove_download_result(&g).await;
+                                    }
+                                }
+                            }
                             EngineCommand::FetchTorrentUrl { url, fallback_name } => {
                                 if url.to_ascii_lowercase().starts_with("magnet:?") {
-                                    let req = AddDownloadRequest {
-                                        url,
-                                        filename: (!fallback_name.is_empty()).then_some(fallback_name),
-                                        dir: Some(active_download_dir.clone()),
-                                        max_connections: current_max_conn,
-                                        ..Default::default()
-                                    };
-                                    let _ = cmd_tx_self.try_send(EngineCommand::AddDownload(req));
+                                    if current_pick_magnet {
+                                        let _ = cmd_tx_self.try_send(
+                                            EngineCommand::FetchMagnetMetadata { magnet: url },
+                                        );
+                                    } else {
+                                        let req = AddDownloadRequest {
+                                            url,
+                                            filename: (!fallback_name.is_empty())
+                                                .then_some(fallback_name),
+                                            dir: Some(active_download_dir.clone()),
+                                            max_connections: current_max_conn,
+                                            ..Default::default()
+                                        };
+                                        let _ = cmd_tx_self
+                                            .try_send(EngineCommand::AddDownload(req));
+                                    }
                                 } else {
                                     let tx = torrent_tx.clone();
                                     tokio::spawn(async move {
-                                        let preview = fetch_and_parse_torrent(&url, &fallback_name).await;
+                                        let preview =
+                                            fetch_and_parse_torrent(&url, &fallback_name).await;
                                         let _ = tx.try_send(preview);
                                     });
                                 }
@@ -421,15 +552,23 @@ impl EngineHandle {
                                 name,
                                 dir,
                                 select_file,
-                                prioritize_head,
+                                piece_order,
+                                sequential_queue,
                             } => {
                                 if let Some(c) = &client {
+                                    // For SequentialFiles, start strictly with the first queued file.
+                                    let initial_select = if piece_order == PieceOrder::SequentialFiles {
+                                        sequential_queue.first().map(|i| i.to_string()).or(select_file)
+                                    } else {
+                                        select_file
+                                    };
                                     match c
                                         .add_torrent_with_files(
                                             &base64,
                                             &dir,
-                                            select_file.as_deref(),
-                                            prioritize_head,
+                                            initial_select.as_deref(),
+                                            piece_order,
+                                            current_head_mb,
                                         )
                                         .await
                                     {
@@ -444,6 +583,8 @@ impl EngineHandle {
                                             );
                                             item.gid = Some(gid);
                                             item.is_torrent = true;
+                                            item.piece_order = piece_order;
+                                            item.sequential_queue = sequential_queue;
                                             item.status = DownloadStatus::Active;
                                             if let Some(p) = &poller {
                                                 p.send_cmd(PollerCommand::Upsert(item.clone()));
@@ -456,6 +597,42 @@ impl EngineHandle {
                                             log::error!("addTorrent failed: {e}");
                                         }
                                     }
+                                }
+                            }
+                            EngineCommand::SetPieceOrder {
+                                id,
+                                gid,
+                                piece_order,
+                                sequential_queue,
+                            } => {
+                                if let Some(p) = &poller {
+                                    p.send_cmd(PollerCommand::SetPieceOrder {
+                                        id,
+                                        order: piece_order,
+                                        queue: sequential_queue,
+                                    });
+                                }
+                                if let Some(c) = &client {
+                                    let _ = c
+                                        .set_piece_order(&gid, piece_order, current_head_mb)
+                                        .await;
+                                }
+                            }
+                            EngineCommand::UpdateSelectedFiles { gid, select_file } => {
+                                if let Some(c) = &client {
+                                    let _ = c.set_selected_files(&gid, &select_file).await;
+                                }
+                            }
+                            EngineCommand::AddTrackers { gid, trackers } => {
+                                if let Some(c) = &client {
+                                    let mut opts = serde_json::Map::new();
+                                    opts.insert("bt-tracker".into(), json!(trackers.trim()));
+                                    let _ = c.change_option(&gid, opts).await;
+                                }
+                            }
+                            EngineCommand::SetInspectGid(gid) => {
+                                if let Some(p) = &poller {
+                                    p.send_cmd(PollerCommand::SetInspectGid(gid));
                                 }
                             }
                             EngineCommand::StopSeeding { gid } => {
@@ -590,6 +767,8 @@ impl EngineHandle {
                                 current_max_conn = settings.max_connections_per_server.clamp(1, 16);
                                 current_ua = settings.user_agent.clone();
                                 sort_by_type = settings.sort_by_type_folders;
+                                current_head_mb = settings.sequential_head_mb;
+                                current_pick_magnet = settings.pick_magnet_files;
                                 toasts_enabled.store(settings.toast_notifications, Ordering::Relaxed);
                                 if let Ok(exe) = std::env::current_exe() {
                                     let _ = dm_win32::set_autostart(settings.start_with_windows, &exe);
@@ -617,6 +796,12 @@ impl EngineHandle {
                                             &settings.stream_piece_selector,
                                             &settings.seed_ratio,
                                             settings.seed_time_mins,
+                                        )
+                                        .await;
+                                    let _ = c
+                                        .set_global_upload_limits(
+                                            settings.upload_limit_bps,
+                                            settings.per_torrent_upload_limit_bps,
                                         )
                                         .await;
                                 }
@@ -714,9 +899,13 @@ fn open_url_external(url: String) {
 async fn run_torrent_search(
     query: String,
     category: TorrentCategory,
+    page: usize,
+    append: bool,
     torznab_url: String,
     torznab_api_key: String,
 ) -> TorrentSearchOutcome {
+    let page = page.max(1);
+    let page_size = 40usize;
     let http = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .user_agent("Slipstream/0.1")
@@ -726,6 +915,9 @@ async fn run_torrent_search(
         Err(e) => {
             return TorrentSearchOutcome {
                 query,
+                page,
+                append,
+                has_more: false,
                 results: Vec::new(),
                 error: Some(format!("HTTP client init failed: {e}")),
             };
@@ -734,13 +926,28 @@ async fn run_torrent_search(
 
     let mut results = Vec::new();
     let mut errors = Vec::new();
+    let mut has_more = false;
 
     // 1. Optional user-configured Torznab endpoint (Prowlarr / Jackett / self-hosted).
     if !torznab_url.trim().is_empty() {
-        let t_url = build_torznab_search_url(&torznab_url, &torznab_api_key, &query, category);
+        let offset = (page - 1) * page_size;
+        let t_url = build_torznab_search_url(
+            &torznab_url,
+            &torznab_api_key,
+            &query,
+            category,
+            offset,
+            page_size,
+        );
         match http.get(&t_url).send().await {
             Ok(resp) if resp.status().is_success() => match resp.text().await {
-                Ok(xml) => results.extend(parse_torznab_rss(&xml, category)),
+                Ok(xml) => {
+                    let parsed = parse_torznab_rss(&xml, category);
+                    if parsed.len() >= page_size / 2 {
+                        has_more = true;
+                    }
+                    results.extend(parsed);
+                }
                 Err(e) => errors.push(format!("Torznab read failed: {e}")),
             },
             Ok(resp) => errors.push(format!("Torznab returned HTTP {}", resp.status().as_u16())),
@@ -749,11 +956,16 @@ async fn run_torrent_search(
     }
 
     // 2. Built-in public-domain / open-source Internet Archive torrent search.
-    let ia_url = build_archive_org_search_url(&query, category, 40);
+    let ia_url = build_archive_org_search_url(&query, category, page_size, page);
     match http.get(&ia_url).send().await {
         Ok(resp) if resp.status().is_success() => match resp.text().await {
             Ok(body) => match parse_archive_org_response(&body, category) {
-                Ok(items) => results.extend(items),
+                Ok(items) => {
+                    if items.len() >= page_size {
+                        has_more = true;
+                    }
+                    results.extend(items);
+                }
                 Err(e) => errors.push(e),
             },
             Err(e) => errors.push(format!("Internet Archive read failed: {e}")),
@@ -776,9 +988,41 @@ async fn run_torrent_search(
 
     TorrentSearchOutcome {
         query,
+        page,
+        append,
+        has_more,
         results,
         error,
     }
+}
+
+fn read_saved_metadata_torrent(
+    meta_dir: &Path,
+    info_hash: &str,
+) -> Result<(String, Vec<u8>, TorrentTree), String> {
+    let mut candidate = if !info_hash.trim().is_empty() {
+        let p = meta_dir.join(format!("{}.torrent", info_hash.trim().to_ascii_lowercase()));
+        p.is_file().then_some(p)
+    } else {
+        None
+    };
+    if candidate.is_none()
+        && let Ok(entries) = std::fs::read_dir(meta_dir)
+    {
+        candidate = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("torrent")))
+            .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+    }
+    let path = candidate
+        .ok_or_else(|| "aria2c completed metadata fetch but no .torrent file was found".to_string())?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("cannot read metadata torrent: {e}"))?;
+    let _ = std::fs::remove_file(&path);
+    let meta = parse_torrent_metadata(&bytes)?;
+    let suggested: Vec<usize> = (0..meta.files.len()).collect();
+    let tree = TorrentTree::new(&meta.files, &suggested);
+    Ok((meta.name, bytes, tree))
 }
 
 async fn fetch_and_parse_torrent(url: &str, fallback_name: &str) -> TorrentPreview {

@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use dm_core::bitfield::{bitfield_to_hd_map, heatmap_to_segments, hex_to_buckets};
-use dm_core::{AddDownloadRequest, SpeedLimit};
+use dm_core::{
+    AddDownloadRequest, PieceOrder, SpeedLimit, TorrentFileEntry, TorrentPeerEntry, TrackerEntry,
+    decode_peer_id, format_peer_flags, peer_progress_from_bitfield,
+};
 use reqwest::Client;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -255,7 +258,8 @@ impl Aria2Client {
     }
 
     pub async fn add_torrent(&self, torrent_base64: &str, dir: &Path) -> Result<String, RpcError> {
-        self.add_torrent_with_files(torrent_base64, dir, None, false).await
+        self.add_torrent_with_files(torrent_base64, dir, None, PieceOrder::SwarmRandom, 16)
+            .await
     }
 
     pub async fn add_torrent_with_files(
@@ -263,15 +267,16 @@ impl Aria2Client {
         torrent_base64: &str,
         dir: &Path,
         select_file: Option<&str>,
-        prioritize_head: bool,
+        piece_order: PieceOrder,
+        head_mb: u32,
     ) -> Result<String, RpcError> {
         let mut opts = Map::new();
         opts.insert("dir".into(), json!(dir.display().to_string()));
         if let Some(sel) = select_file.filter(|s| !s.trim().is_empty()) {
             opts.insert("select-file".into(), json!(sel.trim()));
         }
-        if prioritize_head {
-            opts.insert("bt-prioritize-piece".into(), json!("head"));
+        if let Some(prio) = piece_order.aria2_prioritize_value(head_mb) {
+            opts.insert("bt-prioritize-piece".into(), json!(prio));
         }
         let res = self
             .call(
@@ -280,6 +285,49 @@ impl Aria2Client {
             )
             .await?;
         Ok(res.as_str().unwrap_or_default().to_string())
+    }
+
+    /// Starts a metadata-only fetch for a `magnet:?` link so Slipstream can open its folder-tree
+    /// picker before downloading payload files.
+    pub async fn add_magnet_metadata(
+        &self,
+        magnet_url: &str,
+        meta_dir: &Path,
+    ) -> Result<String, RpcError> {
+        let _ = std::fs::create_dir_all(meta_dir);
+        let mut opts = Map::new();
+        opts.insert("dir".into(), json!(meta_dir.display().to_string()));
+        opts.insert("bt-metadata-only".into(), json!("true"));
+        opts.insert("bt-save-metadata".into(), json!("true"));
+        opts.insert("follow-torrent".into(), json!("false"));
+        let res = self
+            .call("aria2.addUri", vec![json!([magnet_url]), Value::Object(opts)])
+            .await?;
+        Ok(res.as_str().unwrap_or_default().to_string())
+    }
+
+    pub async fn set_piece_order(
+        &self,
+        gid: &str,
+        piece_order: PieceOrder,
+        head_mb: u32,
+    ) -> Result<Value, RpcError> {
+        let mut opts = Map::new();
+        let val = piece_order
+            .aria2_prioritize_value(head_mb)
+            .unwrap_or_default();
+        opts.insert("bt-prioritize-piece".into(), json!(val));
+        self.change_option(gid, opts).await
+    }
+
+    pub async fn set_selected_files(
+        &self,
+        gid: &str,
+        select_file: &str,
+    ) -> Result<Value, RpcError> {
+        let mut opts = Map::new();
+        opts.insert("select-file".into(), json!(select_file.trim()));
+        self.change_option(gid, opts).await
     }
 
     pub async fn change_option(&self, gid: &str, opts: Map<String, Value>) -> Result<Value, RpcError> {
@@ -380,9 +428,122 @@ impl Aria2Client {
         self.call("aria2.unpauseAll", vec![]).await
     }
 
+    pub async fn set_global_upload_limits(
+        &self,
+        overall_bps: u64,
+        per_torrent_bps: u64,
+    ) -> Result<Value, RpcError> {
+        let mut opts = Map::new();
+        opts.insert("max-overall-upload-limit".into(), json!(overall_bps.to_string()));
+        opts.insert("max-upload-limit".into(), json!(per_torrent_bps.to_string()));
+        self.call("aria2.changeGlobalOption", vec![Value::Object(opts)])
+            .await
+    }
+
     pub async fn shutdown(&self) -> Result<Value, RpcError> {
         self.call("aria2.shutdown", vec![]).await
     }
+}
+
+/// Converts `aria2.getFiles` JSON array into typed `TorrentFileEntry` rows.
+pub fn parse_files_json(raw: &[Value]) -> Vec<TorrentFileEntry> {
+    let parse_u64 = |v: &Value, k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str().and_then(|s| s.parse().ok()).or_else(|| x.as_u64()))
+            .unwrap_or(0)
+    };
+    raw.iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let index = parse_u64(v, "index").max((i + 1) as u64) as usize;
+            let selected = v
+                .get("selected")
+                .and_then(|s| s.as_bool().or_else(|| s.as_str().map(|t| t == "true")))
+                .unwrap_or(true);
+            TorrentFileEntry {
+                index,
+                path: v
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                length: parse_u64(v, "length"),
+                completed: parse_u64(v, "completedLength"),
+                selected,
+            }
+        })
+        .collect()
+}
+
+/// Converts `aria2.getPeers` JSON array into typed `TorrentPeerEntry` rows.
+pub fn parse_peers_json(raw: &[Value]) -> Vec<TorrentPeerEntry> {
+    let parse_u64 = |v: &Value, k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str().and_then(|s| s.parse().ok()).or_else(|| x.as_u64()))
+            .unwrap_or(0)
+    };
+    let parse_bool = |v: &Value, k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_bool().or_else(|| x.as_str().map(|t| t == "true")))
+            .unwrap_or(false)
+    };
+    raw.iter()
+        .map(|v| {
+            let ip = v.get("ip").and_then(Value::as_str).unwrap_or_default();
+            let port = v.get("port").and_then(Value::as_str).unwrap_or("0");
+            let seeder = parse_bool(v, "seeder");
+            let am_choking = parse_bool(v, "amChoking");
+            let peer_choking = parse_bool(v, "peerChoking");
+            let bf = v.get("bitfield").and_then(Value::as_str).unwrap_or_default();
+            let pid = v.get("peerId").and_then(Value::as_str).unwrap_or_default();
+            TorrentPeerEntry {
+                addr: format!("{ip}:{port}"),
+                peer_id: decode_peer_id(pid),
+                down_bps: parse_u64(v, "downloadSpeed"),
+                up_bps: parse_u64(v, "uploadSpeed"),
+                seeder,
+                progress: peer_progress_from_bitfield(bf),
+                flags: format_peer_flags(seeder, am_choking, peer_choking),
+            }
+        })
+        .collect()
+}
+
+/// Extracts BitTorrent tracker tiers from `tellStatus` and optional HTTP servers from `getServers`.
+pub fn parse_trackers_json(status: &Value, servers: &[Value]) -> Vec<TrackerEntry> {
+    let mut out = Vec::new();
+    if let Some(tiers) = status
+        .pointer("/bittorrent/announceList")
+        .and_then(Value::as_array)
+    {
+        for (tier_idx, tier) in tiers.iter().enumerate() {
+            if let Some(list) = tier.as_array() {
+                for url in list.iter().filter_map(Value::as_str) {
+                    if !url.trim().is_empty() {
+                        out.push(TrackerEntry {
+                            url: url.trim().to_string(),
+                            tier: tier_idx,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for file_entry in servers {
+        if let Some(list) = file_entry.get("servers").and_then(Value::as_array) {
+            for s in list {
+                if let Some(uri) = s.get("currentUri").or_else(|| s.get("uri")).and_then(Value::as_str)
+                    && !uri.trim().is_empty()
+                {
+                    out.push(TrackerEntry {
+                        url: uri.trim().to_string(),
+                        tier: 99,
+                    });
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Decorates an aria2 status JSON object with `rustyfiles` HyperDownload fields:

@@ -7,8 +7,8 @@ use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use dm_core::{
-    DownloadItem, DownloadStatus, FileCategory, HEATMAP_BUCKETS, HostRule, PostProcessOptions,
-    RowDisplayCache, SpeedRingBuffer,
+    DownloadItem, DownloadStatus, FileCategory, HEATMAP_BUCKETS, HostRule, PieceOrder,
+    PostProcessOptions, RowDisplayCache, SpeedRingBuffer,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
@@ -168,6 +168,8 @@ impl Storage {
                 is_seeding: false,
                 uploaded_bytes: 0,
                 seed_ratio: 0.0,
+                piece_order: PieceOrder::SwarmRandom,
+                sequential_queue: Vec::new(),
                 display: RowDisplayCache::default(),
                 created_at,
                 updated_at,

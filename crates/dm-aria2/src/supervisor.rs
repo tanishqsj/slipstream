@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use dm_core::BtEncryption;
 use dm_win32::JobObject;
 use parking_lot::Mutex;
 use rand::RngCore;
@@ -42,6 +43,16 @@ pub struct Aria2Config {
     pub proxy_url: String,
     pub seed_ratio: String,
     pub seed_time_mins: u32,
+    pub upload_limit_bps: u64,
+    pub per_torrent_upload_limit_bps: u64,
+    pub bt_enable_dht: bool,
+    pub bt_enable_dht6: bool,
+    pub bt_enable_pex: bool,
+    pub bt_encryption: BtEncryption,
+    pub bt_listen_port: String,
+    pub bt_dht_listen_port: String,
+    pub bt_extra_trackers: String,
+    pub bt_exclude_trackers: String,
     pub rpc_port: u16,
     pub rpc_secret: String,
 }
@@ -69,6 +80,16 @@ impl Aria2Config {
             proxy_url: String::new(),
             seed_ratio: "0.0".to_string(),
             seed_time_mins: 0,
+            upload_limit_bps: 0,
+            per_torrent_upload_limit_bps: 0,
+            bt_enable_dht: true,
+            bt_enable_dht6: true,
+            bt_enable_pex: true,
+            bt_encryption: BtEncryption::AllowPlain,
+            bt_listen_port: "6881-6999".to_string(),
+            bt_dht_listen_port: "6881-6999".to_string(),
+            bt_extra_trackers: String::new(),
+            bt_exclude_trackers: String::new(),
             rpc_port,
             rpc_secret,
         })
@@ -117,12 +138,38 @@ impl Aria2Config {
             .arg(format!("--stream-piece-selector={}", sanitize_selector(&self.stream_piece_selector)))
             .arg(format!("--seed-ratio={}", if self.seed_ratio.trim().is_empty() { "0.0" } else { self.seed_ratio.trim() }))
             .arg(format!("--seed-time={}", self.seed_time_mins))
+            .arg(format!("--max-overall-upload-limit={}", self.upload_limit_bps))
+            .arg(format!("--max-upload-limit={}", self.per_torrent_upload_limit_bps))
+            .arg(format!("--enable-dht={}", if self.bt_enable_dht { "true" } else { "false" }))
+            .arg(format!("--enable-dht6={}", if self.bt_enable_dht6 { "true" } else { "false" }))
+            .arg(format!("--enable-peer-exchange={}", if self.bt_enable_pex { "true" } else { "false" }))
             .arg("--save-session-interval=15")
             .arg(format!("--save-session={}", session.display()))
             .arg("--summary-interval=0")
             .arg("--console-log-level=warn");
         if self.optimize_concurrent {
             cmd.arg("--optimize-concurrent-downloads=true");
+        }
+        match self.bt_encryption {
+            BtEncryption::AllowPlain => {}
+            BtEncryption::RequireCrypto => {
+                cmd.arg("--bt-require-crypto=true");
+            }
+            BtEncryption::ForceArc4 => {
+                cmd.arg("--bt-force-encryption=true");
+            }
+        }
+        if !self.bt_listen_port.trim().is_empty() {
+            cmd.arg(format!("--listen-port={}", self.bt_listen_port.trim()));
+        }
+        if !self.bt_dht_listen_port.trim().is_empty() {
+            cmd.arg(format!("--dht-listen-port={}", self.bt_dht_listen_port.trim()));
+        }
+        if !self.bt_extra_trackers.trim().is_empty() {
+            cmd.arg(format!("--bt-tracker={}", self.bt_extra_trackers.trim()));
+        }
+        if !self.bt_exclude_trackers.trim().is_empty() {
+            cmd.arg(format!("--bt-exclude-tracker={}", self.bt_exclude_trackers.trim()));
         }
         if !self.proxy_url.trim().is_empty() {
             cmd.arg(format!("--all-proxy={}", self.proxy_url.trim()));

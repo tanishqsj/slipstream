@@ -32,16 +32,20 @@ pub fn render_torrent_search(
     category: TorrentCategory,
     sort: TorrentSort,
     loading: bool,
+    loading_more: bool,
+    has_more: bool,
     error: Option<String>,
     has_torznab: bool,
     p: &ThemePalette,
     state: Entity<AppState>,
     inputs: InputBundle,
 ) -> AnyElement {
+    let total_found = results.len();
     let i_paste = inputs.tor_query.clone();
     let i_clear = inputs.tor_query.clone();
     let i_go = inputs.tor_query.clone();
     let st_go = state.clone();
+    let st_more = state.clone();
     let st_close = state.clone();
 
     let mut cat_strip = h_flex().gap(px(6.0));
@@ -324,10 +328,33 @@ pub fn render_torrent_search(
                 .child(body),
         )
         .child(
-            div()
-                .text_size(px(p.px_scaled(11.0)))
-                .text_color(p.text_tertiary)
-                .child("Built-in search queries public-domain & open-source Internet Archive torrents. Configure your own Torznab / Prowlarr / Jackett endpoint in Options → Browser & rustyfiles."),
+            h_flex()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(p.px_scaled(11.0)))
+                        .text_color(p.text_tertiary)
+                        .child(format!(
+                            "{total_found} result(s) • Built-in: Internet Archive. Configure Torznab / Prowlarr / Jackett in Options → Browser & rustyfiles."
+                        )),
+                )
+                .child(if loading_more {
+                    badge("Loading more…", p.accent, p.selection).into_any_element()
+                } else if has_more {
+                    button("ts-load-more", "Load More", Some(IconName::Plus), false, p, move |_, _, cx| {
+                        st_more.update(cx, |st, cx| {
+                            st.load_more_torrents();
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element()
+                } else {
+                    div().into_any_element()
+                }),
         )
         .into_any_element()
 }

@@ -6,8 +6,8 @@
 //! - Keyboard Shortcuts & About Slipstream dialogs
 
 use dm_core::{
-    MotionPreset, ThemeMode, TorrentCategory, TorrentSearchResult, TorrentSort, WindowMaterial,
-    format_speed,
+    BtEncryption, MotionPreset, PieceOrder, ThemeMode, TorrentCategory, TorrentSearchResult,
+    TorrentSort, WindowMaterial, format_speed,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -31,6 +31,8 @@ pub struct TorrentSearchSnapshot {
     pub category: TorrentCategory,
     pub sort: TorrentSort,
     pub loading: bool,
+    pub loading_more: bool,
+    pub has_more: bool,
     pub error: Option<String>,
     pub has_torznab: bool,
 }
@@ -71,6 +73,7 @@ pub fn render_modal(
         ActiveModal::AddUrl { .. } => 2,
         ActiveModal::HotSwap { .. } => 3,
         ActiveModal::TorrentPicker { .. } => 7,
+        ActiveModal::FetchingMagnet { .. } => 9,
         ActiveModal::TorrentSearch => 8,
         ActiveModal::Options { .. } => 4,
         ActiveModal::Shortcuts => 5,
@@ -93,20 +96,76 @@ pub fn render_modal(
             name,
             base64,
             tree,
+            piece_order,
             error,
         } => crate::ui::torrent_tree::render_torrent_picker(
             name.clone(),
             base64.clone(),
             tree.clone(),
+            *piece_order,
             error.clone(),
             p,
             state,
         ),
+        ActiveModal::FetchingMagnet { gid, magnet } => {
+            let st_cancel = state;
+            let cancel_gid = gid.clone();
+            let short_mag = dm_core::short_source_label(magnet, 60);
+            v_flex()
+                .absolute()
+                .top(px(170.0))
+                .left(px(300.0))
+                .right(px(300.0))
+                .p(px(18.0))
+                .gap(px(10.0))
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(p.border)
+                .bg(p.card_bg)
+                .shadow_md()
+                .child(
+                    h_flex()
+                        .gap(px(8.0))
+                        .child(rf_ui::Icon::new(IconName::LoaderCircle).size(px(16.0)).text_color(p.accent))
+                        .child(
+                            div()
+                                .text_size(px(p.px_scaled(14.5)))
+                                .text_color(p.text)
+                                .child("Fetching magnet metadata…"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(p.text_secondary)
+                        .child(short_mag),
+                )
+                .child(
+                    h_flex().justify_end().child(button(
+                        "mag-cancel",
+                        "Cancel",
+                        None,
+                        false,
+                        p,
+                        move |_, _, cx| {
+                            let g = cancel_gid.clone();
+                            st_cancel.update(cx, |st, cx| {
+                                st.engine.send(EngineCommand::CancelMagnetMetadata { gid: g });
+                                st.modal = ActiveModal::None;
+                                cx.notify();
+                            });
+                        },
+                    )),
+                )
+                .into_any_element()
+        }
         ActiveModal::TorrentSearch => crate::ui::torrent_search::render_torrent_search(
             torrent_search.results,
             torrent_search.category,
             torrent_search.sort,
             torrent_search.loading,
+            torrent_search.loading_more,
+            torrent_search.has_more,
             torrent_search.error,
             torrent_search.has_torznab,
             p,
@@ -505,6 +564,7 @@ fn render_options(
     let tabs = [
         (OptionsTab::General, "opt-tab-gen", "General"),
         (OptionsTab::Connection, "opt-tab-conn", "Connection"),
+        (OptionsTab::BitTorrent, "opt-tab-bt", "BitTorrent"),
         (OptionsTab::PostProcess, "opt-tab-post", "File Types"),
         (OptionsTab::Interface, "opt-tab-ui", "Interface"),
         (OptionsTab::Integration, "opt-tab-int", "Browser & rustyfiles"),
@@ -637,11 +697,12 @@ fn render_options(
                         });
                     })
                 })))
-                .child(section_label("ARIA2C PIECE SELECTOR (STREAMING VS SWARM)", p))
+                .child(section_label("HTTP/FTP PIECE SELECTOR (NON-TORRENT)", p))
                 .child(h_flex().gap(px(6.0)).children([
                     ("default", "Default"),
                     ("inorder", "In-Order"),
-                    ("geom", "Geom (Fast Start)"),
+                    ("geom", "Geom"),
+                    ("random", "Random"),
                 ].into_iter().map(|(val, label)| {
                     let s = s_sel.clone();
                     choice_chip(format!("opt-sel-{val}"), label, cfg.stream_piece_selector == val, p, move |_, _, cx| {
@@ -683,30 +744,6 @@ fn render_options(
                         cx.notify();
                     });
                 }))
-                .child(section_label("TORRENT SEEDING LIMITS (0 = STOP IMMEDIATELY)", p))
-                .child(h_flex().gap(px(6.0))
-                    .children(["0.0", "0.5", "1.0", "2.0"].into_iter().map(|r| {
-                        let s = state.clone();
-                        choice_chip(format!("opt-sr-{r}"), format!("{r}×"), cfg.seed_ratio == r, p, move |_, _, cx| {
-                            s.update(cx, |st, cx| {
-                                st.settings.seed_ratio = r.to_string();
-                                st.persist_settings();
-                                cx.notify();
-                            });
-                        })
-                    }))
-                    .child(div().w(px(12.0)))
-                    .children([(0u32, "0m"), (15, "15m"), (60, "60m"), (180, "180m")].into_iter().map(|(mins, label)| {
-                        let s = state.clone();
-                        choice_chip(format!("opt-st-{mins}"), label, cfg.seed_time_mins == mins, p, move |_, _, cx| {
-                            s.update(cx, |st, cx| {
-                                st.settings.seed_time_mins = mins;
-                                st.persist_settings();
-                                cx.notify();
-                            });
-                        })
-                    })),
-                )
                 .child(section_label("PROXY URL (HTTP / SOCKS5, OPTIONAL)", p))
                 .child(rf_input_row(
                     "opt-proxy",
@@ -736,6 +773,123 @@ fn render_options(
                     move |_, window, cx| {
                         i_ua_c.update(cx, |inp, cx| inp.set_value("", window, cx));
                     },
+                ))
+                .into_any_element()
+        }
+        OptionsTab::BitTorrent => {
+            let motion = cfg.motion_preset;
+            let s_dht = state.clone();
+            let s_dht6 = state.clone();
+            let s_pex = state.clone();
+            let s_mag = state.clone();
+            let i_port_p = inputs.opt_bt_port.clone();
+            let i_port_c = inputs.opt_bt_port.clone();
+            let i_trk_p = inputs.opt_bt_trackers.clone();
+            let i_trk_c = inputs.opt_bt_trackers.clone();
+            v_flex()
+                .gap(px(8.0))
+                .child(section_label("DEFAULT PIECE ORDER (NEW TORRENTS)", p))
+                .child(h_flex().gap(px(6.0)).children(PieceOrder::ALL.into_iter().map(|mode| {
+                    let s = state.clone();
+                    choice_chip(format!("bt-po-{}", mode.label()), mode.label(), cfg.default_piece_order == mode, p, move |_, _, cx| {
+                        s.update(cx, |st, cx| {
+                            st.settings.default_piece_order = mode;
+                            st.persist_settings();
+                            cx.notify();
+                        });
+                    })
+                })))
+                .child(section_label("SEQUENTIAL PREVIEW HEAD WINDOW", p))
+                .child(h_flex().gap(px(6.0)).children([8u32, 16, 32, 64].into_iter().map(|mb| {
+                    let s = state.clone();
+                    choice_chip(format!("bt-hd-{mb}"), format!("{mb} MiB"), cfg.sequential_head_mb == mb, p, move |_, _, cx| {
+                        s.update(cx, |st, cx| {
+                            st.settings.sequential_head_mb = mb;
+                            st.persist_settings();
+                            cx.notify();
+                        });
+                    })
+                })))
+                .child(section_label("GLOBAL UPLOAD LIMIT", p))
+                .child(h_flex().gap(px(6.0)).children([
+                    (0u64, "Unlimited"),
+                    (262_144, "256 KiB/s"),
+                    (1_048_576, "1 MiB/s"),
+                    (5 * 1_048_576, "5 MiB/s"),
+                    (10 * 1_048_576, "10 MiB/s"),
+                ].into_iter().map(|(bps, label)| {
+                    let s = state.clone();
+                    choice_chip(format!("bt-ul-{bps}"), label, cfg.upload_limit_bps == bps, p, move |_, _, cx| {
+                        s.update(cx, |st, cx| {
+                            st.settings.upload_limit_bps = bps;
+                            st.persist_settings();
+                            cx.notify();
+                        });
+                    })
+                })))
+                .child(section_label("ENCRYPTION & SEEDING LIMITS", p))
+                .child(h_flex().gap(px(6.0))
+                    .children(BtEncryption::ALL.into_iter().map(|enc| {
+                        let s = state.clone();
+                        choice_chip(format!("bt-enc-{}", enc.label()), enc.label(), cfg.bt_encryption == enc, p, move |_, _, cx| {
+                            s.update(cx, |st, cx| {
+                                st.settings.bt_encryption = enc;
+                                st.persist_settings();
+                                cx.notify();
+                            });
+                        })
+                    }))
+                    .child(div().w(px(10.0)))
+                    .children(["0.0", "0.5", "1.0", "2.0"].into_iter().map(|r| {
+                        let s = state.clone();
+                        choice_chip(format!("opt-sr-{r}"), format!("{r}×"), cfg.seed_ratio == r, p, move |_, _, cx| {
+                            s.update(cx, |st, cx| {
+                                st.settings.seed_ratio = r.to_string();
+                                st.persist_settings();
+                                cx.notify();
+                            });
+                        })
+                    })),
+                )
+                .child(switch_row("bt-mag-pick", "Fetch magnet metadata for file picker", Some("Pause magnets to pick files before downloading payload"), cfg.pick_magnet_files, motion, p, move |_, _, cx| {
+                    s_mag.update(cx, |st, cx| {
+                        st.settings.pick_magnet_files = !st.settings.pick_magnet_files;
+                        st.persist_settings();
+                        cx.notify();
+                    });
+                }))
+                .child(h_flex().gap(px(8.0))
+                    .child(div().flex_1().min_w_0().child(switch_row("bt-dht", "DHT (IPv4)", None, cfg.bt_enable_dht, motion, p, move |_, _, cx| {
+                        s_dht.update(cx, |st, cx| { st.settings.bt_enable_dht = !st.settings.bt_enable_dht; st.persist_settings(); cx.notify(); });
+                    })))
+                    .child(div().flex_1().min_w_0().child(switch_row("bt-dht6", "DHT (IPv6)", None, cfg.bt_enable_dht6, motion, p, move |_, _, cx| {
+                        s_dht6.update(cx, |st, cx| { st.settings.bt_enable_dht6 = !st.settings.bt_enable_dht6; st.persist_settings(); cx.notify(); });
+                    })))
+                    .child(div().flex_1().min_w_0().child(switch_row("bt-pex", "PEX", None, cfg.bt_enable_pex, motion, p, move |_, _, cx| {
+                        s_pex.update(cx, |st, cx| { st.settings.bt_enable_pex = !st.settings.bt_enable_pex; st.persist_settings(); cx.notify(); });
+                    }))),
+                )
+                .child(section_label("LISTEN PORT RANGE (APPLIES ON RESTART)", p))
+                .child(rf_input_row(
+                    "bt-port",
+                    &inputs.opt_bt_port,
+                    p,
+                    move |_, window, cx| {
+                        let clip = clipboard_text(cx);
+                        if !clip.is_empty() { i_port_p.update(cx, |inp, cx| inp.set_value(clip, window, cx)); }
+                    },
+                    move |_, window, cx| i_port_c.update(cx, |inp, cx| inp.set_value("", window, cx)),
+                ))
+                .child(section_label("EXTRA DEFAULT TRACKERS (COMMA-SEPARATED, APPLIES ON RESTART)", p))
+                .child(rf_input_row(
+                    "bt-trk",
+                    &inputs.opt_bt_trackers,
+                    p,
+                    move |_, window, cx| {
+                        let clip = clipboard_text(cx);
+                        if !clip.is_empty() { i_trk_p.update(cx, |inp, cx| inp.set_value(clip, window, cx)); }
+                    },
+                    move |_, window, cx| i_trk_c.update(cx, |inp, cx| inp.set_value("", window, cx)),
                 ))
                 .into_any_element()
         }
@@ -942,6 +1096,8 @@ fn render_options(
     let i_px_save = inputs.opt_proxy;
     let i_tz_url_save = inputs.opt_torznab_url;
     let i_tz_key_save = inputs.opt_torznab_key;
+    let i_bt_port_save = inputs.opt_bt_port;
+    let i_bt_trk_save = inputs.opt_bt_trackers;
     let st_done = state;
 
     v_flex()
@@ -978,6 +1134,8 @@ fn render_options(
                     let px_str = i_px_save.read(cx).value().to_string();
                     let tz_url_str = i_tz_url_save.read(cx).value().to_string();
                     let tz_key_str = i_tz_key_save.read(cx).value().to_string();
+                    let bt_port_str = i_bt_port_save.read(cx).value().to_string();
+                    let bt_trk_str = i_bt_trk_save.read(cx).value().to_string();
                     st_save.update(cx, |st, cx| {
                         if !dir_str.trim().is_empty() {
                             st.settings.default_download_dir = std::path::PathBuf::from(dir_str.trim());
@@ -986,6 +1144,8 @@ fn render_options(
                         st.settings.proxy_url = px_str.trim().to_string();
                         st.settings.torznab_url = tz_url_str.trim().to_string();
                         st.settings.torznab_api_key = tz_key_str.trim().to_string();
+                        st.settings.bt_listen_port = bt_port_str.trim().to_string();
+                        st.settings.bt_extra_trackers = bt_trk_str.trim().to_string();
                         st.persist_settings();
                         st.modal = ActiveModal::None;
                         cx.notify();
