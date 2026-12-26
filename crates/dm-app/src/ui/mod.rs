@@ -16,9 +16,9 @@ use dm_core::{
 use dm_win32::{ActiveMaterial, BackdropController, TaskbarState, set_taskbar_progress};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Task, Window, div, px, rgb, uniform_list,
+    AnyElement, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px, rgb, uniform_list,
 };
 use rf_ui::input::{InputEvent, InputState};
 use rf_ui::title_bar::{Labels as TitleLabels, Surface as TitleSurface, TitleBar};

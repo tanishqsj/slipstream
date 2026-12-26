@@ -369,7 +369,6 @@ impl EngineHandle {
                             EngineCommand::SetSpeedLimit(limit) => {
                                 if let Some(p) = &poller {
                                     p.send_cmd(PollerCommand::SetSpeedLimit(limit));
-                                    p.send_cmd(PollerCommand::SetBlockSleep(settings.block_sleep));
                                 }
                                 if let Some(c) = &client {
                                     let _ = c.set_global_speed_limit(limit).await;
