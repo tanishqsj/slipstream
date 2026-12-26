@@ -56,7 +56,7 @@ impl SlipstreamWindow {
         let active_material = backdrop.apply(hwnd, look.effective_material(), look.theme.is_dark(), look.glass);
         let applied_look_key = look_key(&look);
         let shutdown_engine = state.read(cx).engine.clone();
-        cx.on_app_quit(move |_| {
+        cx.on_app_quit(move |_, _| {
             shutdown_engine.send(EngineCommand::Shutdown);
             std::future::ready(())
         })
@@ -66,11 +66,14 @@ impl SlipstreamWindow {
         let pump = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(200)).await;
+                if this.upgrade().is_none() {
+                    break;
+                }
                 let mut changed = false;
                 let mut look_changed = None;
                 let mut taskbar_state = TaskbarState::None;
 
-                let ok = st_for_pump.update(cx, |st, _| {
+                st_for_pump.update(cx, |st, _| {
                     // Drain latest engine snapshot (keep only newest to avoid UI queue buildup).
                     while let Ok(snap) = st.snapshot_rx.try_recv() {
                         taskbar_state = match snap.aggregate_progress() {
@@ -101,25 +104,26 @@ impl SlipstreamWindow {
                         changed = true;
                     }
                 });
-                if ok.is_err() {
-                    break;
-                }
 
-                if changed {
-                    let _ = this.update(cx, |win, cx| {
-                        let hwnd = win.hwnd;
-                        if let Some(new_look) = look_changed {
-                            win.active_material = win.backdrop.apply(
-                                hwnd,
-                                new_look.effective_material(),
-                                new_look.theme.is_dark(),
-                                new_look.glass,
-                            );
-                            win.applied_look_key = look_key(&new_look);
-                        }
-                        set_taskbar_progress(hwnd, taskbar_state);
-                        cx.notify();
-                    });
+                if changed
+                    && this
+                        .update(cx, |win, cx| {
+                            let hwnd = win.hwnd;
+                            if let Some(new_look) = look_changed {
+                                win.active_material = win.backdrop.apply(
+                                    hwnd,
+                                    new_look.effective_material(),
+                                    new_look.theme.is_dark(),
+                                    new_look.glass,
+                                );
+                                win.applied_look_key = look_key(&new_look);
+                            }
+                            set_taskbar_progress(hwnd, taskbar_state);
+                            cx.notify();
+                        })
+                        .is_err()
+                {
+                    break;
                 }
             }
         });

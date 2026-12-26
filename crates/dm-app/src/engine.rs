@@ -315,11 +315,16 @@ fn run_post_process(mut item: DownloadItem, storage: Option<Storage>, rt_handle:
                 && let Some(expected) = opts.expected_sha256.as_deref().filter(|s| !s.trim().is_empty())
             {
                 match dm_postprocess::verify_sha256(&path, expected, &cancel) {
-                    Ok(ok) => item.sha256_verified = Some(ok),
+                    Ok(ok) => {
+                        item.sha256_verified = Some(ok);
+                        if let Some(s) = &storage {
+                            let _ = rt_handle.block_on(s.upsert_download(&item));
+                        }
+                    }
                     Err(e) => {
                         item.sha256_verified = Some(false);
                         item.error_message = Some(e.to_string());
-                        if let Some(s) = storage {
+                        if let Some(s) = &storage {
                             let _ = rt_handle.block_on(s.upsert_download(&item));
                         }
                         return;

@@ -190,10 +190,13 @@ fn main() {
             cx.new(|cx| SlipstreamWindow::new(state.clone(), window, cx))
         });
 
-        if let Err(e) = opened {
-            log::error!("failed to open main window: {e:#}");
-            cx.quit();
-        }
+        cx.spawn(async move |cx| {
+            if let Err(e) = opened.await {
+                log::error!("failed to open main window: {e:#}");
+                let _ = cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
     });
 }
 
