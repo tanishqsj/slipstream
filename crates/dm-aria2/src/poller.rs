@@ -207,6 +207,17 @@ pub fn spawn_poller(
                 let _ = &version;
             }
 
+            // Refresh drive free space & completed-file existence every ~5 seconds (15 * 350 ms).
+            let check_disk = tick == 1 || tick % 15 == 0;
+            if check_disk {
+                drives = list_drives();
+            }
+
+            // Precompute all row labels & disk checks strictly off the UI thread.
+            for item in by_id.values_mut() {
+                item.refresh_display_cache(check_disk);
+            }
+
             let mut items: Vec<DownloadItem> = by_id.values().cloned().collect();
             items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
 
@@ -227,11 +238,6 @@ pub fn spawn_poller(
                 global_history.push(aggregate_speed_bps);
             } else {
                 global_history.clear();
-            }
-
-            // Refresh drive free space every ~5 seconds (15 * 350 ms).
-            if tick % 15 == 0 {
-                drives = list_drives();
             }
 
             let snapshot = EngineSnapshot {

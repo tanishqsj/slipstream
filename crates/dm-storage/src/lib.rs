@@ -8,7 +8,7 @@ use std::str::FromStr;
 use chrono::{DateTime, Utc};
 use dm_core::{
     DownloadItem, DownloadStatus, FileCategory, HEATMAP_BUCKETS, HostRule, PostProcessOptions,
-    SpeedRingBuffer,
+    RowDisplayCache, SpeedRingBuffer,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
@@ -165,6 +165,7 @@ impl Storage {
                 segments: Vec::new(),
                 speed_history: SpeedRingBuffer::new(),
                 is_torrent: row.get::<i64, _>("is_torrent") != 0,
+                display: RowDisplayCache::default(),
                 created_at,
                 updated_at,
             });

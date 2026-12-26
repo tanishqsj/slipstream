@@ -112,6 +112,14 @@ impl Aria2Client {
         if !headers.is_empty() {
             opts.insert("header".into(), json!(headers));
         }
+        if req.post_process.verify_sha256
+            && let Some(expected) = req.post_process.expected_sha256.as_deref().map(str::trim)
+            && expected.len() == 64
+            && expected.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            opts.insert("checksum".into(), json!(format!("sha-256={}", expected.to_ascii_lowercase())));
+            opts.insert("check-integrity".into(), json!("true"));
+        }
 
         let res = self
             .call("aria2.addUri", vec![json!([req.url]), Value::Object(opts)])
@@ -209,12 +217,34 @@ impl Aria2Client {
         speed_limit: SpeedLimit,
         default_dir: &Path,
         user_agent: &str,
+        proxy_url: &str,
+        optimize_concurrent: bool,
+        max_tries: u32,
+        retry_wait_secs: u32,
+        timeout_secs: u32,
+        stream_piece_selector: &str,
+        seed_ratio: &str,
+        seed_time_mins: u32,
     ) -> Result<Value, RpcError> {
         let mut opts = Map::new();
         opts.insert("max-concurrent-downloads".into(), json!(max_concurrent.clamp(1, 16).to_string()));
         opts.insert("max-connection-per-server".into(), json!(max_connections.clamp(1, 16).to_string()));
         opts.insert("split".into(), json!(max_connections.clamp(1, 16).to_string()));
         opts.insert("max-overall-download-limit".into(), json!(speed_limit.to_aria2_value()));
+        opts.insert("optimize-concurrent-downloads".into(), json!(if optimize_concurrent { "true" } else { "false" }));
+        opts.insert("max-tries".into(), json!(max_tries.to_string()));
+        opts.insert("retry-wait".into(), json!(retry_wait_secs.to_string()));
+        opts.insert("timeout".into(), json!(timeout_secs.max(5).to_string()));
+        let selector = match stream_piece_selector {
+            "inorder" => "inorder",
+            "geom" => "geom",
+            "random" => "random",
+            _ => "default",
+        };
+        opts.insert("stream-piece-selector".into(), json!(selector));
+        opts.insert("all-proxy".into(), json!(proxy_url.trim()));
+        opts.insert("seed-ratio".into(), json!(if seed_ratio.trim().is_empty() { "0.0" } else { seed_ratio.trim() }));
+        opts.insert("seed-time".into(), json!(seed_time_mins.to_string()));
         if !default_dir.as_os_str().is_empty() {
             opts.insert("dir".into(), json!(default_dir.display().to_string()));
         }
@@ -222,6 +252,92 @@ impl Aria2Client {
             opts.insert("user-agent".into(), json!(user_agent.trim()));
         }
         self.call("aria2.changeGlobalOption", vec![Value::Object(opts)]).await
+    }
+
+    pub async fn add_torrent(&self, torrent_base64: &str, dir: &Path) -> Result<String, RpcError> {
+        let res = self
+            .call(
+                "aria2.addTorrent",
+                vec![json!(torrent_base64), json!([]), json!({ "dir": dir.display().to_string() })],
+            )
+            .await?;
+        Ok(res.as_str().unwrap_or_default().to_string())
+    }
+
+    pub async fn add_metalink(&self, metalink_base64: &str, dir: &Path) -> Result<String, RpcError> {
+        let res = self
+            .call(
+                "aria2.addMetalink",
+                vec![json!(metalink_base64), json!({ "dir": dir.display().to_string() })],
+            )
+            .await?;
+        Ok(res
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string())
+    }
+
+    /// Reorders a waiting download in aria2's queue (`how`: `POS_SET`, `POS_CUR`, `POS_END`).
+    pub async fn change_position(&self, gid: &str, pos: i64, how: &str) -> Result<Value, RpcError> {
+        self.call("aria2.changePosition", vec![json!(gid), json!(pos), json!(how)]).await
+    }
+
+    /// Replaces or appends mirror URIs on an existing download without dropping its GID.
+    pub async fn change_uri(
+        &self,
+        gid: &str,
+        file_index: u32,
+        del_uris: &[String],
+        add_uris: &[String],
+    ) -> Result<Value, RpcError> {
+        self.call(
+            "aria2.changeUri",
+            vec![json!(gid), json!(file_index), json!(del_uris), json!(add_uris)],
+        )
+        .await
+    }
+
+    pub async fn get_files(&self, gid: &str) -> Result<Vec<Value>, RpcError> {
+        match self.call("aria2.getFiles", vec![json!(gid)]).await? {
+            Value::Array(arr) => Ok(arr),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    pub async fn get_peers(&self, gid: &str) -> Result<Vec<Value>, RpcError> {
+        match self.call("aria2.getPeers", vec![json!(gid)]).await? {
+            Value::Array(arr) => Ok(arr),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    pub async fn get_servers(&self, gid: &str) -> Result<Vec<Value>, RpcError> {
+        match self.call("aria2.getServers", vec![json!(gid)]).await? {
+            Value::Array(arr) => Ok(arr),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    pub async fn get_global_stat(&self) -> Result<Value, RpcError> {
+        self.call("aria2.getGlobalStat", vec![]).await
+    }
+
+    pub async fn force_pause(&self, gid: &str) -> Result<Value, RpcError> {
+        self.call("aria2.forcePause", vec![json!(gid)]).await
+    }
+
+    pub async fn force_remove(&self, gid: &str) -> Result<Value, RpcError> {
+        self.call("aria2.forceRemove", vec![json!(gid)]).await
+    }
+
+    pub async fn purge_download_result(&self) -> Result<Value, RpcError> {
+        self.call("aria2.purgeDownloadResult", vec![]).await
+    }
+
+    pub async fn save_session(&self) -> Result<Value, RpcError> {
+        self.call("aria2.saveSession", vec![]).await
     }
 
     pub async fn pause_all(&self) -> Result<Value, RpcError> {

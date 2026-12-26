@@ -5,13 +5,14 @@
 //! - 5-tab IDM-style **Options Dialog** (`General`, `Connection`, `Post-Process`, `Interface`, `Browser & rustyfiles`)
 //! - Keyboard Shortcuts & About Slipstream dialogs
 
-use dm_core::{ThemeMode, WindowMaterial, format_speed};
+use dm_core::{MotionPreset, ThemeMode, WindowMaterial, format_speed};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Entity, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, div, hsla, px,
+    Animation, AnimationExt, AnyElement, Entity, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, div, hsla, px,
 };
 use rf_ui::IconName;
+use std::time::Duration;
 
 use crate::engine::EngineCommand;
 use crate::state::{ActiveModal, AppState, OptionsTab};
@@ -50,6 +51,15 @@ pub fn render_modal(
         })
         .into_any_element();
 
+    let modal_key: u8 = match modal {
+        ActiveModal::None => 0,
+        ActiveModal::CommandPalette { .. } => 1,
+        ActiveModal::AddUrl { .. } => 2,
+        ActiveModal::HotSwap { .. } => 3,
+        ActiveModal::Options { .. } => 4,
+        ActiveModal::Shortcuts => 5,
+        ActiveModal::About => 6,
+    };
     let card = match modal {
         ActiveModal::None => unreachable!(),
         ActiveModal::CommandPalette { error } => {
@@ -59,7 +69,7 @@ pub fn render_modal(
             shrink_in_place,
             verify_sha256,
             error,
-        } => render_add_url(*shrink_in_place, *verify_sha256, error.clone(), p, s, state, inputs),
+        } => render_add_url(*shrink_in_place, *verify_sha256, error.clone(), p, s, settings_snapshot.motion_preset, state, inputs),
         ActiveModal::HotSwap { id, name, error } => {
             render_hot_swap(id.clone(), name.clone(), error.clone(), p, s, state, inputs)
         }
@@ -76,7 +86,24 @@ pub fn render_modal(
         ActiveModal::About => render_about(p, state, linked_to_rustyfiles),
     };
 
-    vec![scrim, card]
+    let preset = settings_snapshot.motion_preset;
+    let animated_card: AnyElement = if preset.is_enabled() && dm_win32::system_animations_enabled() {
+        let ms = preset.reveal_ms().max(110);
+        div()
+            .absolute()
+            .inset_0()
+            .child(card)
+            .with_animation(
+                ("modal-pop", modal_key as usize),
+                Animation::new(Duration::from_millis(ms)).with_easing(move |t| preset.ease_spatial(t)),
+                move |el, t| el.opacity(t.clamp(0.0, 1.0)).mt(px(16.0 * (1.0 - t))),
+            )
+            .into_any_element()
+    } else {
+        card
+    };
+
+    vec![scrim, animated_card]
 }
 
 fn section_label(text: &'static str, p: &ThemePalette) -> impl IntoElement {
@@ -198,6 +225,7 @@ fn render_add_url(
     error: Option<String>,
     p: &ThemePalette,
     s: dm_core::Strings,
+    preset: MotionPreset,
     state: Entity<AppState>,
     inputs: InputBundle,
 ) -> AnyElement {
@@ -262,6 +290,7 @@ fn render_add_url(
             s.shrink_in_place,
             Some("Extract ZIP archives in place without needing 2× free disk space"),
             shrink_in_place,
+            preset,
             p,
             move |_, _, cx| {
                 st_chk_s.update(cx, |st, cx| {
@@ -275,8 +304,9 @@ fn render_add_url(
         .child(switch_row(
             "add-sw-sha",
             s.verify_sha256,
-            Some("Verify file digest after completion"),
+            Some("Verify file digest after completion (uses native aria2 checksum when 64-hex)"),
             verify_sha256,
+            preset,
             p,
             move |_, _, cx| {
                 st_chk_v.update(cx, |st, cx| {
@@ -458,10 +488,12 @@ fn render_options(
             let st_win = state.clone();
             let st_toast = state.clone();
             let st_sleep = state.clone();
+            let st_sort = state.clone();
             let i_dir_p = inputs.opt_dir.clone();
             let i_dir_c = inputs.opt_dir.clone();
+            let motion = cfg.motion_preset;
             v_flex()
-                .gap(px(10.0))
+                .gap(px(9.0))
                 .child(section_label("DEFAULT DOWNLOAD FOLDER", p))
                 .child(rf_input_row(
                     "opt-dir",
@@ -499,21 +531,28 @@ fn render_options(
                         });
                     })
                 })))
-                .child(switch_row("opt-sleep", "Block sleep while downloading", Some("SetThreadExecutionState active during transfers"), cfg.block_sleep, p, move |_, _, cx| {
+                .child(switch_row("opt-sort", "Sort downloads by type", Some("Auto-route Archives, Media, and Software into subfolders"), cfg.sort_by_type_folders, motion, p, move |_, _, cx| {
+                    st_sort.update(cx, |st, cx| {
+                        st.settings.sort_by_type_folders = !st.settings.sort_by_type_folders;
+                        st.persist_settings();
+                        cx.notify();
+                    });
+                }))
+                .child(switch_row("opt-sleep", "Block sleep while downloading", Some("SetThreadExecutionState active during transfers"), cfg.block_sleep, motion, p, move |_, _, cx| {
                     st_sleep.update(cx, |st, cx| {
                         st.settings.block_sleep = !st.settings.block_sleep;
                         st.persist_settings();
                         cx.notify();
                     });
                 }))
-                .child(switch_row("opt-toast", "Action Center notifications", Some("Notify when downloads finish or signed links expire"), cfg.toast_notifications, p, move |_, _, cx| {
+                .child(switch_row("opt-toast", "Action Center notifications", Some("Notify when downloads finish or signed links expire"), cfg.toast_notifications, motion, p, move |_, _, cx| {
                     st_toast.update(cx, |st, cx| {
                         st.settings.toast_notifications = !st.settings.toast_notifications;
                         st.persist_settings();
                         cx.notify();
                     });
                 }))
-                .child(switch_row("opt-auto", "Start with Windows", Some("Off by default; removed cleanly by --uninstall"), cfg.start_with_windows, p, move |_, _, cx| {
+                .child(switch_row("opt-auto", "Start with Windows", Some("Off by default; removed cleanly by --uninstall"), cfg.start_with_windows, motion, p, move |_, _, cx| {
                     st_win.update(cx, |st, cx| {
                         st.settings.start_with_windows = !st.settings.start_with_windows;
                         st.persist_settings();
@@ -533,13 +572,20 @@ fn render_options(
             ];
             let i_ua_p = inputs.opt_ua.clone();
             let i_ua_c = inputs.opt_ua.clone();
+            let i_px_p = inputs.opt_proxy.clone();
+            let i_px_c = inputs.opt_proxy.clone();
+            let s_optc = state.clone();
+            let s_cache = state.clone();
+            let s_sel = state.clone();
+            let s_ret = state.clone();
+            let motion = cfg.motion_preset;
             let cur_limit = if cfg.speed_limit_bps == 0 {
                 "Unlimited".to_string()
             } else {
                 format_speed(cfg.speed_limit_bps)
             };
             v_flex()
-                .gap(px(10.0))
+                .gap(px(8.0))
                 .child(section_label("SPEED LIMITER", p))
                 .child(div().text_size(px(12.0)).text_color(p.text_secondary).child(format!("Current limit: {cur_limit}")))
                 .child(h_flex().gap(px(6.0)).children(presets.into_iter().map(|(bps, label)| {
@@ -551,6 +597,67 @@ fn render_options(
                         });
                     })
                 })))
+                .child(section_label("ARIA2C PIECE SELECTOR (STREAMING VS SWARM)", p))
+                .child(h_flex().gap(px(6.0)).children([
+                    ("default", "Default"),
+                    ("inorder", "In-Order"),
+                    ("geom", "Geom (Fast Start)"),
+                ].into_iter().map(|(val, label)| {
+                    let s = s_sel.clone();
+                    choice_chip(format!("opt-sel-{val}"), label, cfg.stream_piece_selector == val, p, move |_, _, cx| {
+                        s.update(cx, |st, cx| {
+                            st.settings.stream_piece_selector = val.to_string();
+                            st.persist_settings();
+                            cx.notify();
+                        });
+                    })
+                })))
+                .child(section_label("ARIA2C DISK CACHE & RETRIES", p))
+                .child(h_flex().gap(px(6.0))
+                    .children([16u32, 32, 64, 128].into_iter().map(|mb| {
+                        let s = s_cache.clone();
+                        choice_chip(format!("opt-dc-{mb}"), format!("{mb}M"), cfg.disk_cache_mb == mb, p, move |_, _, cx| {
+                            s.update(cx, |st, cx| {
+                                st.settings.disk_cache_mb = mb;
+                                st.persist_settings();
+                                cx.notify();
+                            });
+                        })
+                    }))
+                    .child(div().w(px(12.0)))
+                    .children([(3u32, "3 tries"), (5, "5 tries"), (10, "10 tries"), (0, "∞ tries")].into_iter().map(|(n, label)| {
+                        let s = s_ret.clone();
+                        choice_chip(format!("opt-rt-{n}"), label, cfg.max_tries == n, p, move |_, _, cx| {
+                            s.update(cx, |st, cx| {
+                                st.settings.max_tries = n;
+                                st.persist_settings();
+                                cx.notify();
+                            });
+                        })
+                    })),
+                )
+                .child(switch_row("opt-optc", "Optimize concurrent downloads", Some("aria2c auto-tunes concurrency from live throughput"), cfg.optimize_concurrent, motion, p, move |_, _, cx| {
+                    s_optc.update(cx, |st, cx| {
+                        st.settings.optimize_concurrent = !st.settings.optimize_concurrent;
+                        st.persist_settings();
+                        cx.notify();
+                    });
+                }))
+                .child(section_label("PROXY URL (HTTP / SOCKS5, OPTIONAL)", p))
+                .child(rf_input_row(
+                    "opt-proxy",
+                    &inputs.opt_proxy,
+                    p,
+                    move |_, window, cx| {
+                        let clip = clipboard_text(cx);
+                        if !clip.is_empty() {
+                            i_px_p.update(cx, |inp, cx| inp.set_value(clip, window, cx));
+                        }
+                    },
+                    move |_, window, cx| {
+                        i_px_c.update(cx, |inp, cx| inp.set_value("", window, cx));
+                    },
+                ))
                 .child(section_label("CUSTOM USER-AGENT (OPTIONAL)", p))
                 .child(rf_input_row(
                     "opt-ua",
@@ -571,17 +678,18 @@ fn render_options(
         OptionsTab::PostProcess => {
             let s1 = state.clone();
             let s2 = state.clone();
+            let motion = cfg.motion_preset;
             v_flex()
                 .gap(px(10.0))
                 .child(section_label("DEFAULT POST-DOWNLOAD ACTIONS", p))
-                .child(switch_row("opt-pp-shrink", "Auto shrink-in-place ZIP", Some("Default for newly added downloads"), cfg.default_shrink_in_place, p, move |_, _, cx| {
+                .child(switch_row("opt-pp-shrink", "Auto shrink-in-place ZIP", Some("Default for newly added downloads"), cfg.default_shrink_in_place, motion, p, move |_, _, cx| {
                     s1.update(cx, |st, cx| {
                         st.settings.default_shrink_in_place = !st.settings.default_shrink_in_place;
                         st.persist_settings();
                         cx.notify();
                     });
                 }))
-                .child(switch_row("opt-pp-sha", "Auto verify SHA-256", Some("Enable digest verification field by default"), cfg.default_verify_sha256, p, move |_, _, cx| {
+                .child(switch_row("opt-pp-sha", "Auto verify SHA-256", Some("Uses native aria2 checksum=sha-256 for 64-hex digests"), cfg.default_verify_sha256, motion, p, move |_, _, cx| {
                     s2.update(cx, |st, cx| {
                         st.settings.default_verify_sha256 = !st.settings.default_verify_sha256;
                         st.persist_settings();
@@ -596,28 +704,46 @@ fn render_options(
             let s_sb = state.clone();
             let s_st = state.clone();
             let s_cp = state.clone();
+            let s_fps = state.clone();
             let s_cs = state.clone();
             let s_cv = state.clone();
             let s_ce = state.clone();
             let s_th = state.clone();
             let s_mt = state.clone();
+            let s_mo = state.clone();
+            let motion = cfg.motion_preset;
             v_flex()
-                .gap(px(8.0))
+                .gap(px(7.0))
+                .child(section_label("MOTION FEEL (CLOSED-FORM GPU SPRINGS)", p))
+                .child(h_flex().gap(px(6.0)).children([
+                    MotionPreset::Snappy,
+                    MotionPreset::Bouncy,
+                    MotionPreset::Calm,
+                    MotionPreset::Off,
+                ].into_iter().map(|preset| {
+                    let s = s_mo.clone();
+                    choice_chip(format!("opt-mo-{}", preset.label()), preset.label(), cfg.motion_preset == preset, p, move |_, _, cx| {
+                        s.update(cx, |st, cx| { st.settings.motion_preset = preset; st.persist_settings(); cx.notify(); });
+                    })
+                })))
                 .child(section_label("LAYOUT & BARS (IDM CUSTOMIZATION)", p))
-                .child(switch_row("opt-ui-mb", "Show Menu Bar", None, cfg.show_menu_bar, p, move |_, _, cx| {
+                .child(switch_row("opt-ui-mb", "Show Menu Bar", None, cfg.show_menu_bar, motion, p, move |_, _, cx| {
                     s_mb.update(cx, |st, cx| { st.settings.show_menu_bar = !st.settings.show_menu_bar; st.persist_settings(); cx.notify(); });
                 }))
-                .child(switch_row("opt-ui-tb", "Show Action Toolbar", None, cfg.show_toolbar, p, move |_, _, cx| {
+                .child(switch_row("opt-ui-tb", "Show Action Toolbar", None, cfg.show_toolbar, motion, p, move |_, _, cx| {
                     s_tb.update(cx, |st, cx| { st.settings.show_toolbar = !st.settings.show_toolbar; st.persist_settings(); cx.notify(); });
                 }))
-                .child(switch_row("opt-ui-sb", "Show Left Sidebar", None, cfg.show_sidebar, p, move |_, _, cx| {
+                .child(switch_row("opt-ui-sb", "Show Left Sidebar", None, cfg.show_sidebar, motion, p, move |_, _, cx| {
                     s_sb.update(cx, |st, cx| { st.settings.show_sidebar = !st.settings.show_sidebar; st.persist_settings(); cx.notify(); });
                 }))
-                .child(switch_row("opt-ui-st", "Show Status Bar", None, cfg.show_status_bar, p, move |_, _, cx| {
+                .child(switch_row("opt-ui-st", "Show Status Bar", None, cfg.show_status_bar, motion, p, move |_, _, cx| {
                     s_st.update(cx, |st, cx| { st.settings.show_status_bar = !st.settings.show_status_bar; st.persist_settings(); cx.notify(); });
                 }))
-                .child(switch_row("opt-ui-cp", "Compact Download Rows", Some("Fit more items per screen"), cfg.compact_rows, p, move |_, _, cx| {
+                .child(switch_row("opt-ui-cp", "Compact Download Rows", Some("Fit more items per screen"), cfg.compact_rows, motion, p, move |_, _, cx| {
                     s_cp.update(cx, |st, cx| { st.settings.compact_rows = !st.settings.compact_rows; st.persist_settings(); cx.notify(); });
+                }))
+                .child(switch_row("opt-ui-fps", "Show Live FPS Readout", Some("Display frame cadence in the Status Bar during motion"), cfg.show_fps_overlay, motion, p, move |_, _, cx| {
+                    s_fps.update(cx, |st, cx| { st.settings.show_fps_overlay = !st.settings.show_fps_overlay; st.persist_settings(); cx.notify(); });
                 }))
                 .child(section_label("VISIBLE COLUMNS", p))
                 .child(h_flex().gap(px(6.0))
@@ -685,6 +811,7 @@ fn render_options(
     let st_save = state.clone();
     let i_dir_save = inputs.opt_dir;
     let i_ua_save = inputs.opt_ua;
+    let i_px_save = inputs.opt_proxy;
     let st_done = state;
 
     v_flex()
@@ -718,11 +845,13 @@ fn render_options(
                 .child(button("opt-save", "Save & Apply", Some(IconName::Check), true, p, move |_, _, cx| {
                     let dir_str = i_dir_save.read(cx).value().to_string();
                     let ua_str = i_ua_save.read(cx).value().to_string();
+                    let px_str = i_px_save.read(cx).value().to_string();
                     st_save.update(cx, |st, cx| {
                         if !dir_str.trim().is_empty() {
                             st.settings.default_download_dir = std::path::PathBuf::from(dir_str.trim());
                         }
                         st.settings.user_agent = ua_str.trim().to_string();
+                        st.settings.proxy_url = px_str.trim().to_string();
                         st.persist_settings();
                         st.modal = ActiveModal::None;
                         cx.notify();

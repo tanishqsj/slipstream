@@ -130,6 +130,33 @@ pub enum EngineHealth {
     Unavailable { reason: String },
 }
 
+/// Precomputed formatted strings & disk status produced off-thread in `dm-aria2::poller`
+/// so GPUI's `uniform_list` paint loop does zero formatting or disk I/O per frame.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowDisplayCache {
+    pub size_label: String,
+    pub speed_label: String,
+    pub eta_label: String,
+    pub source_short: String,
+    pub dir_label: String,
+    pub percent_label: String,
+    pub file_exists: bool,
+}
+
+impl Default for RowDisplayCache {
+    fn default() -> Self {
+        Self {
+            size_label: String::new(),
+            speed_label: String::new(),
+            eta_label: String::new(),
+            source_short: String::new(),
+            dir_label: String::new(),
+            percent_label: String::new(),
+            file_exists: true,
+        }
+    }
+}
+
 /// Immutable per-download snapshot pushed from the background poller to the UI thread.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DownloadItem {
@@ -162,6 +189,9 @@ pub struct DownloadItem {
     /// Fixed 60-sample speed sparkline for the Inspector drawer.
     pub speed_history: SpeedRingBuffer,
     pub is_torrent: bool,
+    /// Pre-formatted strings & off-thread disk check for zero-allocation UI frames.
+    #[serde(default)]
+    pub display: RowDisplayCache,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -201,9 +231,54 @@ impl DownloadItem {
             segments: Vec::new(),
             speed_history: SpeedRingBuffer::new(),
             is_torrent: false,
+            display: RowDisplayCache::default(),
             created_at: now,
             updated_at: now,
         }
+    }
+
+    /// Recomputes cached display labels strictly off the UI thread.
+    pub fn refresh_display_cache(&mut self, check_disk: bool) {
+        if check_disk && self.status == DownloadStatus::Complete {
+            self.display.file_exists = self.dest_path().exists();
+        } else if self.status != DownloadStatus::Complete {
+            self.display.file_exists = true;
+        }
+        let is_searching = self.status == DownloadStatus::Waiting && self.total_bytes == 0;
+        self.display.size_label = if is_searching {
+            String::new()
+        } else if self.total_bytes > 0 {
+            format!(
+                "{} / {}",
+                crate::format_bytes(self.completed_bytes),
+                crate::format_bytes(self.total_bytes)
+            )
+        } else {
+            crate::format_bytes(self.completed_bytes)
+        };
+        self.display.speed_label = match self.status {
+            DownloadStatus::Paused => "Paused".to_string(),
+            DownloadStatus::Complete => {
+                if !self.display.file_exists {
+                    "Deleted".to_string()
+                } else {
+                    "Done".to_string()
+                }
+            }
+            DownloadStatus::LinkExpired => "Expired".to_string(),
+            _ => crate::format_speed(self.speed_bps),
+        };
+        self.display.eta_label = if matches!(
+            self.status,
+            DownloadStatus::Complete | DownloadStatus::Paused | DownloadStatus::LinkExpired
+        ) {
+            "—".to_string()
+        } else {
+            crate::format_eta(self.eta_seconds())
+        };
+        self.display.source_short = crate::short_source_label(&self.url, 48);
+        self.display.dir_label = self.dir.display().to_string();
+        self.display.percent_label = format!("{}%", (self.progress() * 100.0).round() as u32);
     }
 
     pub fn progress(&self) -> f32 {
@@ -371,6 +446,20 @@ pub struct AppSettings {
     // Appearance overrides (None = follow rustyfiles look.json / system)
     pub theme_override: Option<crate::look::ThemeMode>,
     pub material_override: Option<crate::look::WindowMaterial>,
+    // Motion & GPU telemetry
+    pub motion_preset: crate::motion::MotionPreset,
+    pub show_fps_overlay: bool,
+    // Advanced aria2c 1.37 capabilities
+    pub disk_cache_mb: u32,
+    pub optimize_concurrent: bool,
+    pub max_tries: u32,
+    pub retry_wait_secs: u32,
+    pub timeout_secs: u32,
+    pub stream_piece_selector: String,
+    pub proxy_url: String,
+    pub sort_by_type_folders: bool,
+    pub seed_ratio: String,
+    pub seed_time_mins: u32,
 }
 
 impl Default for AppSettings {
@@ -397,6 +486,18 @@ impl Default for AppSettings {
             col_source: true,
             theme_override: None,
             material_override: None,
+            motion_preset: crate::motion::MotionPreset::Snappy,
+            show_fps_overlay: false,
+            disk_cache_mb: 32,
+            optimize_concurrent: false,
+            max_tries: 5,
+            retry_wait_secs: 3,
+            timeout_secs: 30,
+            stream_piece_selector: "default".to_string(),
+            proxy_url: String::new(),
+            sort_by_type_folders: false,
+            seed_ratio: "0.0".to_string(),
+            seed_time_mins: 0,
         }
     }
 }

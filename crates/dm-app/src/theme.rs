@@ -91,7 +91,7 @@ impl ThemePalette {
             border: self.border,
             accent: self.accent,
             font_family: gpui::SharedString::from(self.font_family.clone()),
-            animations: || true,
+            animations: dm_win32::system_animations_enabled,
         }
     }
 }

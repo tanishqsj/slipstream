@@ -131,6 +131,58 @@ impl Drop for BackdropController {
     }
 }
 
+/// Drives a spring-animated liquid glass lens on `rf-glass`'s dedicated Direct3D 11 GPU thread.
+/// Coordinates are logical pixels converted by `scale_factor`. No-op without HyperGlass.
+#[cfg(all(windows, feature = "hyperglass"))]
+#[allow(clippy::too_many_arguments)]
+pub fn set_lens(
+    hwnd: isize,
+    slot: u8,
+    key: u64,
+    rect: [f32; 4],
+    clip: [f32; 4],
+    radius_px: f32,
+    animate: bool,
+) {
+    if hwnd == 0 {
+        return;
+    }
+    rf_glass::set_lens(
+        hwnd,
+        slot,
+        Some(rf_glass::LensSpec {
+            key,
+            rect,
+            clip,
+            radius: radius_px,
+        }),
+        animate,
+    );
+}
+
+#[cfg(not(all(windows, feature = "hyperglass")))]
+#[allow(clippy::too_many_arguments)]
+pub fn set_lens(
+    _hwnd: isize,
+    _slot: u8,
+    _key: u64,
+    _rect: [f32; 4],
+    _clip: [f32; 4],
+    _radius_px: f32,
+    _animate: bool,
+) {
+}
+
+#[cfg(all(windows, feature = "hyperglass"))]
+pub fn clear_lens(hwnd: isize, slot: u8, animate: bool) {
+    if hwnd != 0 {
+        rf_glass::set_lens(hwnd, slot, None, animate);
+    }
+}
+
+#[cfg(not(all(windows, feature = "hyperglass")))]
+pub fn clear_lens(_hwnd: isize, _slot: u8, _animate: bool) {}
+
 #[cfg(windows)]
 fn set_immersive_dark_mode(hwnd: isize, dark: bool) {
     use windows::Win32::Foundation::HWND;

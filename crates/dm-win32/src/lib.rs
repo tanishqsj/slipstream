@@ -3,6 +3,7 @@
 //! All calls that touch the disk, registry, COM, or shell run off the GPUI UI thread
 //! unless explicitly documented as UI-thread-bound (taskbar button updates, DWM attributes).
 
+pub mod animation;
 pub mod autostart;
 pub mod backdrop;
 pub mod drives;
@@ -12,8 +13,9 @@ pub mod sleep_lock;
 pub mod taskbar;
 pub mod toast;
 
+pub use animation::system_animations_enabled;
 pub use autostart::{is_autostart_enabled, remove_autostart, set_autostart};
-pub use backdrop::{ActiveMaterial, BackdropController};
+pub use backdrop::{ActiveMaterial, BackdropController, clear_lens, set_lens};
 pub use drives::{free_space_bytes, list_drives};
 pub use job::JobObject;
 pub use look_watch::LookWatcher;

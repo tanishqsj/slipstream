@@ -5,6 +5,7 @@ pub mod bitfield;
 pub mod i18n;
 pub mod look;
 pub mod models;
+pub mod motion;
 pub mod ring_buffer;
 
 pub use bitfield::{HEATMAP_BUCKETS, SegmentRange, bitfield_to_hd_map, decode_bitfield, hex_to_buckets};
@@ -16,8 +17,9 @@ pub use look::{
 pub use models::{
     AddDownloadRequest, AppSettings, DownloadItem, DownloadStatus, DriveInfo, EngineHealth,
     EngineSnapshot, FileCategory, HostRule, HotSwapRequest, PostProcessOptions, QueueFilter,
-    SpeedLimit,
+    RowDisplayCache, SpeedLimit,
 };
+pub use motion::{MotionPreset, RectSpring, Spring};
 pub use ring_buffer::{SPARKLINE_SAMPLES, SpeedRingBuffer};
 
 /// Validates URLs accepted by Slipstream (`http://`, `https://`, `magnet:?`).

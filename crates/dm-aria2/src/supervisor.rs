@@ -33,6 +33,15 @@ pub struct Aria2Config {
     pub max_concurrent_downloads: u32,
     pub max_connections_per_server: u32,
     pub split: u32,
+    pub disk_cache_mb: u32,
+    pub optimize_concurrent: bool,
+    pub max_tries: u32,
+    pub retry_wait_secs: u32,
+    pub timeout_secs: u32,
+    pub stream_piece_selector: String,
+    pub proxy_url: String,
+    pub seed_ratio: String,
+    pub seed_time_mins: u32,
     pub rpc_port: u16,
     pub rpc_secret: String,
 }
@@ -51,6 +60,15 @@ impl Aria2Config {
             max_concurrent_downloads: 5,
             max_connections_per_server: 16,
             split: 16,
+            disk_cache_mb: 32,
+            optimize_concurrent: false,
+            max_tries: 5,
+            retry_wait_secs: 3,
+            timeout_secs: 30,
+            stream_piece_selector: "default".to_string(),
+            proxy_url: String::new(),
+            seed_ratio: "0.0".to_string(),
+            seed_time_mins: 0,
             rpc_port,
             rpc_secret,
         })
@@ -89,10 +107,26 @@ impl Aria2Config {
             .arg("--file-allocation=none")
             .arg("--auto-file-renaming=false")
             .arg("--allow-overwrite=false")
+            .arg("--async-dns=true")
+            .arg("--reuse-uri=true")
+            .arg("--force-save=true")
+            .arg(format!("--disk-cache={}M", self.disk_cache_mb.clamp(0, 512)))
+            .arg(format!("--max-tries={}", self.max_tries))
+            .arg(format!("--retry-wait={}", self.retry_wait_secs))
+            .arg(format!("--timeout={}", self.timeout_secs.max(5)))
+            .arg(format!("--stream-piece-selector={}", sanitize_selector(&self.stream_piece_selector)))
+            .arg(format!("--seed-ratio={}", if self.seed_ratio.trim().is_empty() { "0.0" } else { self.seed_ratio.trim() }))
+            .arg(format!("--seed-time={}", self.seed_time_mins))
             .arg("--save-session-interval=15")
             .arg(format!("--save-session={}", session.display()))
             .arg("--summary-interval=0")
             .arg("--console-log-level=warn");
+        if self.optimize_concurrent {
+            cmd.arg("--optimize-concurrent-downloads=true");
+        }
+        if !self.proxy_url.trim().is_empty() {
+            cmd.arg(format!("--all-proxy={}", self.proxy_url.trim()));
+        }
         if session.is_file() {
             cmd.arg(format!("--input-file={}", session.display()));
         }
@@ -104,6 +138,16 @@ impl Aria2Config {
         }
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         cmd
+    }
+}
+
+/// Validates aria2's `--stream-piece-selector` values.
+fn sanitize_selector(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "inorder" => "inorder",
+        "geom" => "geom",
+        "random" => "random",
+        _ => "default",
     }
 }
 

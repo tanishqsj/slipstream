@@ -1,13 +1,15 @@
 //! Reusable GPUI layout, `rf-ui` icon/input/switch wrappers, and `rustyfiles`-inspired visualizations.
 
-use dm_core::SegmentRange;
+use dm_core::{MotionPreset, SegmentRange};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, ClickEvent, Div, Entity, Hsla, InteractiveElement, IntoElement, ParentElement,
-    Point, Pixels, SharedString, StatefulInteractiveElement, Styled, Window, div, px, relative, rgb,
+    Animation, AnimationExt, AnyElement, App, ClickEvent, Div, Entity, Hsla, InteractiveElement,
+    IntoElement, ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled,
+    Window, canvas, div, ease_in_out, px, relative, rgb,
 };
 use rf_ui::input::{Input, InputState};
 use rf_ui::{Icon, IconName, tooltip};
+use std::time::Duration;
 
 use crate::theme::ThemePalette;
 
@@ -124,6 +126,42 @@ pub fn key_chip(label: &'static str, p: &ThemePalette) -> impl IntoElement {
         .child(label)
 }
 
+/// Invisible `gpui::canvas` bounds probe that drives a spring-animated liquid glass lens
+/// on `rf-glass`'s dedicated Direct3D 11 GPU thread when HyperGlass is active.
+pub fn glass_lens_probe(
+    hwnd: isize,
+    slot: u8,
+    key: u64,
+    radius_px: f32,
+    animate: bool,
+) -> AnyElement {
+    canvas(
+        move |bounds, window, _| {
+            let clip = window.content_mask().bounds;
+            let scale = window.scale_factor();
+            let rect = [
+                f32::from(bounds.origin.x) * scale,
+                f32::from(bounds.origin.y) * scale,
+                f32::from(bounds.size.width) * scale,
+                f32::from(bounds.size.height) * scale,
+            ];
+            let clip_rect = [
+                f32::from(clip.origin.x) * scale,
+                f32::from(clip.origin.y) * scale,
+                f32::from(clip.size.width) * scale,
+                f32::from(clip.size.height) * scale,
+            ];
+            dm_win32::set_lens(hwnd, slot, key, rect, clip_rect, radius_px * scale, animate);
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+    .into_any_element()
+}
+
 /// GPU-drawn horizontal progress bar.
 pub fn progress_bar(fraction: f32, fill: Hsla, track: Hsla, height_px: f32) -> AnyElement {
     div()
@@ -143,8 +181,10 @@ pub fn progress_bar(fraction: f32, fill: Hsla, track: Hsla, height_px: f32) -> A
 }
 
 /// `rustyfiles`-inspired **molten multi-segment bar**: proportional connection spans with bright
-/// leading hot caps on actively writing connections.
+/// leading hot caps that pulse smoothly on actively writing connections.
+#[allow(clippy::too_many_arguments)]
 pub fn molten_segment_bar(
+    id_key: u64,
     segments: &[SegmentRange],
     total: u64,
     done: u64,
@@ -152,6 +192,7 @@ pub fn molten_segment_bar(
     hot_cap: Hsla,
     track: Hsla,
     height_px: f32,
+    animate: bool,
 ) -> AnyElement {
     if segments.is_empty() || total == 0 {
         let f = if total > 0 {
@@ -179,7 +220,16 @@ pub fn molten_segment_bar(
             .rounded_full()
             .bg(fill)
             .when(seg.active && frac > 0.0 && frac < 1.0, |d| {
-                d.child(div().h_full().w(px(3.0)).rounded_full().bg(hot_cap))
+                let cap = div().h_full().w(px(3.5)).rounded_full().bg(hot_cap);
+                if animate {
+                    d.child(cap.with_animation(
+                        ("hot-cap", id_key.wrapping_add(i as u64) as usize),
+                        Animation::new(Duration::from_millis(1200)).repeat().with_easing(ease_in_out),
+                        |el, t| el.opacity(0.45 + 0.55 * t),
+                    ))
+                } else {
+                    d.child(cap)
+                }
             });
         row = row.child(
             div()
@@ -213,8 +263,28 @@ pub fn piece_map_bar(buckets: &[f32], fill: Hsla, track: Hsla, height_px: f32) -
     row.into_any_element()
 }
 
-/// Calm indeterminate bar shown while a waiting download/magnet still has unknown size.
-pub fn searching_bar(accent: Hsla, track: Hsla, height_px: f32) -> AnyElement {
+/// GPU-animated indeterminate shimmer bar matching `rustyfiles`'s `downloads_view::searching_bar`.
+pub fn searching_bar(id_key: u64, accent: Hsla, track: Hsla, height_px: f32, animate: bool) -> AnyElement {
+    let stripe = div()
+        .absolute()
+        .top_0()
+        .h_full()
+        .w(relative(0.32))
+        .rounded_full()
+        .bg(accent.opacity(0.75));
+    let stripe = if animate {
+        stripe
+            .with_animation(
+                ("search-sweep", id_key as usize),
+                Animation::new(Duration::from_millis(1400))
+                    .repeat()
+                    .with_easing(ease_in_out),
+                |el, t| el.left(relative(t * 1.32 - 0.32)),
+            )
+            .into_any_element()
+    } else {
+        stripe.left(relative(0.34)).into_any_element()
+    };
     div()
         .relative()
         .h(px(height_px))
@@ -222,16 +292,7 @@ pub fn searching_bar(accent: Hsla, track: Hsla, height_px: f32) -> AnyElement {
         .rounded_full()
         .overflow_hidden()
         .bg(track)
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left(relative(0.32))
-                .h_full()
-                .w(relative(0.36))
-                .rounded_full()
-                .bg(accent.opacity(0.65)),
-        )
+        .child(stripe)
         .into_any_element()
 }
 
@@ -335,6 +396,7 @@ pub fn button(
     let bg = if primary { p.accent } else { p.card_bg };
     let fg = if primary { p.accent_text } else { p.text };
     let hover = if primary { p.accent.opacity(0.86) } else { p.hover };
+    let pressed = if primary { p.accent.opacity(0.72) } else { p.pressed };
     let border = if primary { p.accent } else { p.border };
     h_flex()
         .id(id.into())
@@ -347,6 +409,7 @@ pub fn button(
         .bg(bg)
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(pressed))
         .text_size(px(p.px_scaled(12.0)))
         .text_color(fg)
         .on_click(on_click)
@@ -417,20 +480,38 @@ pub fn row_icon_btn(
         .child(Icon::new(icon).size(px(14.0)).text_color(fg))
 }
 
-/// Fluent pill toggle switch inspired by `rustyfiles` Settings.
+/// Fluent pill toggle switch with smooth/bouncy spring thumb slide.
 pub fn switch_row(
     id: impl Into<SharedString>,
     label: &'static str,
     desc: Option<&'static str>,
     on: bool,
+    preset: MotionPreset,
     p: &ThemePalette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let id_str: SharedString = id.into();
     let hover = p.hover;
     let track_bg = if on { p.accent } else { p.divider };
     let thumb_bg = if on { p.accent_text } else { p.text_secondary };
+    let thumb = div().size(px(14.0)).rounded_full().bg(thumb_bg);
+    let thumb_el: AnyElement = if preset.is_enabled() {
+        let from_x = if on { 0.0 } else { 16.0 };
+        let to_x = if on { 16.0 } else { 0.0 };
+        let ms = preset.reveal_ms().max(110);
+        thumb
+            .with_animation(
+                SharedString::from(format!("{id_str}-thumb-{}", u8::from(on))),
+                Animation::new(Duration::from_millis(ms)).with_easing(move |t| preset.ease_spatial(t)),
+                move |el, t| el.ml(px((from_x + (to_x - from_x) * t).clamp(-2.0, 18.0))),
+            )
+            .into_any_element()
+    } else {
+        thumb.ml(px(if on { 16.0 } else { 0.0 })).into_any_element()
+    };
+
     h_flex()
-        .id(id.into())
+        .id(id_str)
         .w_full()
         .px(px(6.0))
         .py(px(5.0))
@@ -468,8 +549,7 @@ pub fn switch_row(
                 .flex_shrink_0()
                 .rounded_full()
                 .bg(track_bg)
-                .when(on, |el| el.justify_end())
-                .child(div().size(px(14.0)).rounded_full().bg(thumb_bg)),
+                .child(thumb_el),
         )
 }
 

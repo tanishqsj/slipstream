@@ -28,6 +28,9 @@ pub enum EngineCommand {
     ResumeAll,
     Remove { id: String, gid: Option<String> },
     RemoveCompleted(Vec<(String, Option<String>)>),
+    PurgeStopped,
+    SaveSession,
+    MoveQueue { gid: String, pos: i64, how: String },
     HotSwap { item: DownloadItem, req: HotSwapRequest },
     SetSpeedLimit(SpeedLimit),
     UpdatePostProcess { id: String, opts: PostProcessOptions },
@@ -121,6 +124,15 @@ impl EngineHandle {
                                 cfg.max_connections_per_server =
                                     initial_settings.max_connections_per_server.clamp(1, 16);
                                 cfg.split = initial_settings.max_connections_per_server.clamp(1, 16);
+                                cfg.disk_cache_mb = initial_settings.disk_cache_mb;
+                                cfg.optimize_concurrent = initial_settings.optimize_concurrent;
+                                cfg.max_tries = initial_settings.max_tries;
+                                cfg.retry_wait_secs = initial_settings.retry_wait_secs;
+                                cfg.timeout_secs = initial_settings.timeout_secs;
+                                cfg.stream_piece_selector = initial_settings.stream_piece_selector.clone();
+                                cfg.proxy_url = initial_settings.proxy_url.clone();
+                                cfg.seed_ratio = initial_settings.seed_ratio.clone();
+                                cfg.seed_time_mins = initial_settings.seed_time_mins;
                                 let port = cfg.rpc_port;
                                 let rpc_url = cfg.rpc_url();
                                 let ws_url = cfg.ws_url();
@@ -155,6 +167,14 @@ impl EngineHandle {
                                 initial_limit,
                                 &active_download_dir,
                                 &initial_settings.user_agent,
+                                &initial_settings.proxy_url,
+                                initial_settings.optimize_concurrent,
+                                initial_settings.max_tries,
+                                initial_settings.retry_wait_secs,
+                                initial_settings.timeout_secs,
+                                &initial_settings.stream_piece_selector,
+                                &initial_settings.seed_ratio,
+                                initial_settings.seed_time_mins,
                             )
                             .await;
                     }
@@ -233,6 +253,7 @@ impl EngineHandle {
 
                     let mut current_max_conn = initial_settings.max_connections_per_server.clamp(1, 16);
                     let mut current_ua = initial_settings.user_agent.clone();
+                    let mut sort_by_type = initial_settings.sort_by_type_folders;
 
                     while let Some(cmd) = cmd_rx.recv().await {
                         match cmd {
@@ -246,18 +267,23 @@ impl EngineHandle {
                                 if req.user_agent.is_none() && !current_ua.trim().is_empty() {
                                     req.user_agent = Some(current_ua.clone());
                                 }
-                                let dir = req.dir.clone().unwrap_or_else(|| active_download_dir.clone());
                                 let out = req
                                     .filename
                                     .clone()
                                     .filter(|s| !s.trim().is_empty())
                                     .unwrap_or_else(|| extract_filename(&req.url));
+                                let cat = classify_category(&out);
+                                let mut dir = req.dir.clone().unwrap_or_else(|| active_download_dir.clone());
+                                if sort_by_type {
+                                    dir = dir.join(cat.label());
+                                    let _ = std::fs::create_dir_all(&dir);
+                                }
                                 let mut item = DownloadItem::new_queued(
                                     uuid::Uuid::new_v4().to_string(),
                                     req.url.clone(),
                                     dir.clone(),
                                     out.clone(),
-                                    classify_category(&out),
+                                    cat,
                                     req.max_connections,
                                 );
                                 item.referer = req.referer.clone();
@@ -333,6 +359,21 @@ impl EngineHandle {
                                     }
                                 }
                             }
+                            EngineCommand::PurgeStopped => {
+                                if let Some(c) = &client {
+                                    let _ = c.purge_download_result().await;
+                                }
+                            }
+                            EngineCommand::SaveSession => {
+                                if let Some(c) = &client {
+                                    let _ = c.save_session().await;
+                                }
+                            }
+                            EngineCommand::MoveQueue { gid, pos, how } => {
+                                if let Some(c) = &client {
+                                    let _ = c.change_position(&gid, pos, &how).await;
+                                }
+                            }
                             EngineCommand::HotSwap { item, req } => {
                                 if let Some(c) = &client {
                                     let mut headers = req.headers.clone();
@@ -395,6 +436,7 @@ impl EngineHandle {
                                 active_download_dir = settings.default_download_dir.clone();
                                 current_max_conn = settings.max_connections_per_server.clamp(1, 16);
                                 current_ua = settings.user_agent.clone();
+                                sort_by_type = settings.sort_by_type_folders;
                                 toasts_enabled.store(settings.toast_notifications, Ordering::Relaxed);
                                 if let Ok(exe) = std::env::current_exe() {
                                     let _ = dm_win32::set_autostart(settings.start_with_windows, &exe);
@@ -414,6 +456,14 @@ impl EngineHandle {
                                             limit,
                                             &active_download_dir,
                                             &current_ua,
+                                            &settings.proxy_url,
+                                            settings.optimize_concurrent,
+                                            settings.max_tries,
+                                            settings.retry_wait_secs,
+                                            settings.timeout_secs,
+                                            &settings.stream_piece_selector,
+                                            &settings.seed_ratio,
+                                            settings.seed_time_mins,
                                         )
                                         .await;
                                 }
@@ -442,6 +492,7 @@ impl EngineHandle {
                                     p.stop();
                                 }
                                 if let Some(c) = &client {
+                                    let _ = c.save_session().await;
                                     let _ = c.shutdown().await;
                                 }
                                 if let Some(sup) = &supervisor {

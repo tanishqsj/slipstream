@@ -3,10 +3,11 @@
 
 use dm_core::{AppSettings, format_speed};
 use gpui::{
-    AnyElement, Entity, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, div, px,
+    Animation, AnimationExt, AnyElement, Entity, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, div, px,
 };
 use rf_ui::IconName;
+use std::time::Duration;
 
 use crate::engine::EngineCommand;
 use crate::state::{ActiveModal, AppState, MenuId, OptionsTab};
@@ -109,6 +110,7 @@ pub fn render_menu_dropdown(
         MenuId::Help => help_menu(p, state),
     };
 
+    let preset = cfg.motion_preset;
     let card = v_flex()
         .absolute()
         .top(px(top_px))
@@ -120,10 +122,23 @@ pub fn render_menu_dropdown(
         .border_color(p.border)
         .bg(p.card_bg)
         .shadow_md()
-        .child(panel)
-        .into_any_element();
+        .child(panel);
+    let card_el: AnyElement = if preset.is_enabled() && dm_win32::system_animations_enabled() {
+        let ms = (preset.reveal_ms() * 3 / 4).max(95);
+        card.with_animation(
+            ("menu-pop", menu_id as usize),
+            Animation::new(Duration::from_millis(ms)).with_easing(move |t| preset.ease_spatial(t)),
+            move |el, t| {
+                el.opacity(t.clamp(0.0, 1.0))
+                    .top(px(top_px - 8.0 * (1.0 - t)))
+            },
+        )
+        .into_any_element()
+    } else {
+        card.into_any_element()
+    };
 
-    vec![dismiss, card]
+    vec![dismiss, card_el]
 }
 
 fn tasks_menu(p: &ThemePalette, state: Entity<AppState>, inputs: InputBundle) -> AnyElement {
@@ -134,6 +149,8 @@ fn tasks_menu(p: &ThemePalette, state: Entity<AppState>, inputs: InputBundle) ->
     let s3 = state.clone();
     let s4 = state.clone();
     let s5 = state.clone();
+    let s_purge = state.clone();
+    let s_save = state.clone();
     let s6 = state;
     v_flex()
         .w_full()
@@ -173,6 +190,20 @@ fn tasks_menu(p: &ThemePalette, state: Entity<AppState>, inputs: InputBundle) ->
         .child(menu_item("m-rm-done", "Delete all completed", Some(IconName::Trash), None, None, p, move |_, _, cx| {
             s5.update(cx, |st, cx| {
                 st.remove_completed();
+                st.open_menu = None;
+                cx.notify();
+            });
+        }))
+        .child(menu_item("m-purge", "Purge stopped results", Some(IconName::CircleAlert), None, None, p, move |_, _, cx| {
+            s_purge.update(cx, |st, cx| {
+                st.engine.send(EngineCommand::PurgeStopped);
+                st.open_menu = None;
+                cx.notify();
+            });
+        }))
+        .child(menu_item("m-save-sess", "Save aria2 session now", Some(IconName::Check), None, None, p, move |_, _, cx| {
+            s_save.update(cx, |st, cx| {
+                st.engine.send(EngineCommand::SaveSession);
                 st.open_menu = None;
                 cx.notify();
             });

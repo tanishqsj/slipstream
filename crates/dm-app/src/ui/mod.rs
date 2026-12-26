@@ -6,12 +6,12 @@ pub mod menus;
 pub mod modals;
 pub mod widgets;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dm_bridge::BridgeCommand;
 use dm_core::{
-    AppSettings, DownloadStatus, EngineHealth, FileCategory, QueueFilter, format_bytes,
-    format_eta, format_speed, short_source_label,
+    AppSettings, DownloadStatus, EngineHealth, FileCategory, MotionPreset, QueueFilter, Spring,
+    format_bytes, format_speed, short_source_label,
 };
 use dm_win32::{ActiveMaterial, BackdropController, TaskbarState, set_taskbar_progress};
 use gpui::prelude::FluentBuilder as _;
@@ -30,10 +30,20 @@ use crate::theme::ThemePalette;
 use crate::ui::menus::{render_menu_bar, render_menu_dropdown};
 use crate::ui::modals::render_modal;
 use crate::ui::widgets::{
-    badge, button, chunk_heatmap, h_flex, key_chip, metric_col, molten_segment_bar, piece_map_bar,
-    progress_bar, row_icon_btn, searching_bar, selection_pill, skyline_chart, speed_sparkline,
-    switch_row, toolbar_btn, v_flex,
+    badge, button, chunk_heatmap, glass_lens_probe, h_flex, key_chip, metric_col,
+    molten_segment_bar, piece_map_bar, progress_bar, row_icon_btn, searching_bar, selection_pill,
+    skyline_chart, speed_sparkline, switch_row, toolbar_btn, v_flex,
 };
+
+const SLOT_SIDEBAR_LENS: u8 = 0;
+const SLOT_ROW_LENS: u8 = 1;
+
+fn key_u64(label: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    label.hash(&mut h);
+    h.finish()
+}
 
 fn hwnd_of(window: &Window) -> isize {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -69,6 +79,7 @@ pub struct InputBundle {
     pub swap_url: Entity<InputState>,
     pub opt_dir: Entity<InputState>,
     pub opt_ua: Entity<InputState>,
+    pub opt_proxy: Entity<InputState>,
 }
 
 impl InputBundle {
@@ -87,8 +98,10 @@ impl InputBundle {
     pub fn sync_from_settings(&self, cfg: &AppSettings, window: &mut Window, cx: &mut gpui::App) {
         let dir = cfg.default_download_dir.display().to_string();
         let ua = cfg.user_agent.clone();
+        let proxy = cfg.proxy_url.clone();
         self.opt_dir.update(cx, |inp, cx| inp.set_value(dir, window, cx));
         self.opt_ua.update(cx, |inp, cx| inp.set_value(ua, window, cx));
+        self.opt_proxy.update(cx, |inp, cx| inp.set_value(proxy, window, cx));
     }
 }
 
@@ -99,6 +112,9 @@ pub struct SlipstreamWindow {
     backdrop: BackdropController,
     active_material: ActiveMaterial,
     applied_look_key: String,
+    inspector_spring: Spring,
+    last_frame: Instant,
+    fps_ema: f32,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
     _pump: Task<()>,
@@ -134,6 +150,7 @@ impl SlipstreamWindow {
             }),
             opt_dir: cx.new(|cx| InputState::new(window, cx).placeholder("C:\\Downloads")),
             opt_ua: cx.new(|cx| InputState::new(window, cx).placeholder("Default aria2c User-Agent")),
+            opt_proxy: cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:7890 or socks5://…")),
         };
 
         if let Some(url) = initial_add_url.filter(|u| !u.is_empty()) {
@@ -296,6 +313,8 @@ impl SlipstreamWindow {
             }
         });
 
+        let init_motion = state.read(cx).settings.motion_preset;
+        let init_insp_w = if state.read(cx).inspector_open { 300.0 } else { 0.0 };
         Self {
             state,
             inputs,
@@ -303,6 +322,9 @@ impl SlipstreamWindow {
             backdrop,
             active_material,
             applied_look_key,
+            inspector_spring: Spring::at(init_insp_w, init_motion),
+            last_frame: Instant::now(),
+            fps_ema: 60.0,
             focus,
             _subs: subs,
             _pump: pump,
@@ -438,6 +460,35 @@ impl Render for SlipstreamWindow {
         let sel_paused = selected_item.as_ref().is_some_and(|i| i.status == DownloadStatus::Paused);
         let sel_expired = selected_item.as_ref().is_some_and(|i| i.status == DownloadStatus::LinkExpired);
         let row_height = if cfg.compact_rows { 52.0 } else { 68.0 };
+        let glass_on = active_mat == ActiveMaterial::Glass;
+        let sys_anim = dm_win32::system_animations_enabled();
+        let eff_motion = if sys_anim { cfg.motion_preset } else { MotionPreset::Off };
+        let anim_on = eff_motion.is_enabled();
+
+        // Closed-form spring step for the Inspector drawer (on-demand frames only: 0% CPU at rest).
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32().clamp(0.0, 0.05);
+        self.last_frame = now;
+        if dt > 0.001 && dt < 0.1 {
+            let inst_fps = (1.0 / dt).clamp(1.0, 500.0);
+            self.fps_ema = self.fps_ema * 0.85 + inst_fps * 0.15;
+        }
+        let insp_target = if inspector_open { 300.0 } else { 0.0 };
+        if (self.inspector_spring.target - insp_target).abs() > 0.1 {
+            self.inspector_spring.set_target(insp_target, eff_motion);
+        }
+        self.inspector_spring.step(dt);
+        let insp_w = self.inspector_spring.pos.clamp(0.0, 320.0);
+        if !self.inspector_spring.settled() {
+            window.request_animation_frame();
+        }
+        if !glass_on {
+            dm_win32::clear_lens(hwnd, SLOT_SIDEBAR_LENS, false);
+            dm_win32::clear_lens(hwnd, SLOT_ROW_LENS, false);
+        }
+        if selected_id.is_none() && glass_on {
+            dm_win32::clear_lens(hwnd, SLOT_ROW_LENS, anim_on);
+        }
 
         // 1. Native `rustyfiles` `rf_ui::title_bar::TitleBar` (SVG min/max/restore/close + Snap + Drag).
         let title_content = h_flex()
@@ -595,15 +646,15 @@ impl Render for SlipstreamWindow {
                 .border_color(p.divider)
                 .bg(p.sidebar_bg)
                 .child(sidebar_section_header(s.queues, &p))
-                .child(queue_row("q-all", s.all, Some(IconName::List), all_n, queue_filter == QueueFilter::All && category_filter.is_none(), &p, self.state.clone(), QueueFilter::All, None))
-                .child(queue_row("q-act", s.active, Some(IconName::ArrowDownToLine), active_n, queue_filter == QueueFilter::Active, &p, self.state.clone(), QueueFilter::Active, None))
-                .child(queue_row("q-pau", s.paused, Some(IconName::Pause), paused_n, queue_filter == QueueFilter::Paused, &p, self.state.clone(), QueueFilter::Paused, None))
-                .child(queue_row("q-don", s.done, Some(IconName::CircleCheck), done_n, queue_filter == QueueFilter::Complete, &p, self.state.clone(), QueueFilter::Complete, None))
-                .child(queue_row("q-fai", s.failed, Some(IconName::CircleAlert), failed_n, queue_filter == QueueFilter::Failed, &p, self.state.clone(), QueueFilter::Failed, None))
+                .child(queue_row("q-all", s.all, Some(IconName::List), all_n, queue_filter == QueueFilter::All && category_filter.is_none(), glass_on, hwnd, anim_on, &p, self.state.clone(), QueueFilter::All, None))
+                .child(queue_row("q-act", s.active, Some(IconName::ArrowDownToLine), active_n, queue_filter == QueueFilter::Active, glass_on, hwnd, anim_on, &p, self.state.clone(), QueueFilter::Active, None))
+                .child(queue_row("q-pau", s.paused, Some(IconName::Pause), paused_n, queue_filter == QueueFilter::Paused, glass_on, hwnd, anim_on, &p, self.state.clone(), QueueFilter::Paused, None))
+                .child(queue_row("q-don", s.done, Some(IconName::CircleCheck), done_n, queue_filter == QueueFilter::Complete, glass_on, hwnd, anim_on, &p, self.state.clone(), QueueFilter::Complete, None))
+                .child(queue_row("q-fai", s.failed, Some(IconName::CircleAlert), failed_n, queue_filter == QueueFilter::Failed, glass_on, hwnd, anim_on, &p, self.state.clone(), QueueFilter::Failed, None))
                 .child(sidebar_section_header(s.types, &p))
-                .child(queue_row("c-arc", s.archives, Some(IconName::Archive), 0, category_filter == Some(FileCategory::Archives), &p, self.state.clone(), QueueFilter::All, Some(FileCategory::Archives)))
-                .child(queue_row("c-med", s.media, Some(IconName::FileVideoCamera), 0, category_filter == Some(FileCategory::Media), &p, self.state.clone(), QueueFilter::All, Some(FileCategory::Media)))
-                .child(queue_row("c-sof", s.software, Some(IconName::Package), 0, category_filter == Some(FileCategory::Software), &p, self.state.clone(), QueueFilter::All, Some(FileCategory::Software)))
+                .child(queue_row("c-arc", s.archives, Some(IconName::Archive), 0, category_filter == Some(FileCategory::Archives), glass_on, hwnd, anim_on, &p, self.state.clone(), QueueFilter::All, Some(FileCategory::Archives)))
+                .child(queue_row("c-med", s.media, Some(IconName::FileVideoCamera), 0, category_filter == Some(FileCategory::Media), glass_on, hwnd, anim_on, &p, self.state.clone(), QueueFilter::All, Some(FileCategory::Media)))
+                .child(queue_row("c-sof", s.software, Some(IconName::Package), 0, category_filter == Some(FileCategory::Software), glass_on, hwnd, anim_on, &p, self.state.clone(), QueueFilter::All, Some(FileCategory::Software)))
                 .child(sidebar_section_header(s.drives, &p))
                 .children(snapshot.drives.iter().map(|d| {
                     let used = if d.total_bytes > 0 {
@@ -710,12 +761,15 @@ impl Render for SlipstreamWindow {
                         let rm_id = item.id.clone();
                         let rm_gid = item.gid.clone();
 
+                        let id_key = key_u64(&item.id);
+                        let is_missing = is_done && !item.display.file_exists;
                         let bar_el = if is_searching {
-                            searching_bar(fill, list_palette.divider, 5.5)
+                            searching_bar(id_key, fill, list_palette.divider, 5.5, anim_on)
                         } else if item.is_torrent {
                             piece_map_bar(&item.heatmap, fill, list_palette.divider, 5.5)
                         } else {
                             molten_segment_bar(
+                                id_key,
                                 &item.segments,
                                 item.total_bytes,
                                 item.completed_bytes,
@@ -723,29 +777,15 @@ impl Render for SlipstreamWindow {
                                 hot_cap,
                                 list_palette.divider,
                                 5.5,
+                                anim_on && item.status == DownloadStatus::Active,
                             )
                         };
-                        let size_text = if is_searching {
-                            String::new()
-                        } else if item.total_bytes > 0 {
-                            format!("{} / {}", format_bytes(item.completed_bytes), format_bytes(item.total_bytes))
-                        } else {
-                            format_bytes(item.completed_bytes)
-                        };
-                        let speed_text = if is_paused {
-                            "Paused".to_string()
-                        } else if is_done {
-                            "Done".to_string()
-                        } else if is_expired {
-                            "Expired".to_string()
-                        } else {
-                            format_speed(item.speed_bps)
-                        };
-                        let eta_text = if is_done || is_paused || is_expired {
-                            "—".to_string()
-                        } else {
-                            format_eta(item.eta_seconds())
-                        };
+                        let size_text = item.display.size_label.clone();
+                        let speed_text = item.display.speed_label.clone();
+                        let eta_text = item.display.eta_label.clone();
+                        let dir_text = item.display.dir_label.clone();
+                        let src_text = item.display.source_short.clone();
+                        let pct_text = item.display.percent_label.clone();
 
                         rows.push(
                             h_flex()
@@ -756,14 +796,17 @@ impl Render for SlipstreamWindow {
                                 .items_center()
                                 .border_b_1()
                                 .border_color(list_palette.divider)
-                                .bg(if is_selected { list_palette.selection } else { stripe_bg })
+                                .bg(if is_selected && !glass_on { list_palette.selection } else { stripe_bg })
                                 .hover(move |el| el.bg(hover))
                                 .cursor_pointer()
+                                .when(is_selected && glass_on, |el| {
+                                    el.child(glass_lens_probe(hwnd, SLOT_ROW_LENS, id_key, 8.0, anim_on))
+                                })
                                 .when(is_selected, |el| el.child(selection_pill(list_palette.accent)))
                                 .on_click(move |ev, _, cx| {
                                     st_click.update(cx, |st, cx| {
                                         st.selected_id = Some(row_id.clone());
-                                        if is_done && ev.click_count() >= 2 {
+                                        if is_done && !is_missing && ev.click_count() >= 2 {
                                             st.engine.send(EngineCommand::OpenFile(dbl_open_path.clone()));
                                         }
                                         cx.notify();
@@ -786,7 +829,8 @@ impl Render for SlipstreamWindow {
                                                         .truncate()
                                                         .text_size(px(list_palette.px_scaled(12.8)))
                                                         .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(list_palette.text)
+                                                        .text_color(if is_missing { list_palette.text_tertiary } else { list_palette.text })
+                                                        .when(is_missing, |d| d.line_through())
                                                         .child(item.name.clone()),
                                                 )
                                                 .when(is_expired, |el| {
@@ -875,17 +919,17 @@ impl Render for SlipstreamWindow {
                                                     .child(
                                                         div().flex_1().min_w_0().truncate().child(format!(
                                                             "{} • {}/{} CN{}",
-                                                            item.dir.display(),
+                                                            dir_text,
                                                             item.connections,
                                                             item.max_connections,
                                                             if list_cfg.col_source {
-                                                                format!(" • {}", short_source_label(&item.url, 48))
+                                                                format!(" • {src_text}")
                                                             } else {
                                                                 String::new()
                                                             }
                                                         )),
                                                     )
-                                                    .child(format!("{}%", (item.progress() * 100.0).round() as u32)),
+                                                    .child(pct_text),
                                             )
                                         }),
                                 ),
@@ -899,11 +943,12 @@ impl Render for SlipstreamWindow {
             .into_any_element()
         };
 
-        let inspector = inspector_open.then(|| {
+        let inspector = (insp_w > 1.0).then(|| {
             let mut panel = v_flex()
-                .w(px(300.0))
+                .w(px(insp_w))
                 .h_full()
                 .flex_shrink_0()
+                .overflow_hidden()
                 .p(px(12.0))
                 .gap(px(10.0))
                 .border_l_1()
@@ -934,12 +979,29 @@ impl Render for SlipstreamWindow {
                     .child(sidebar_section_header(s.chunk_heatmap, &p))
                     .child(chunk_heatmap(&item.heatmap, &p))
                     .child(sidebar_section_header(s.post_download, &p))
-                    .child(switch_row("insp-shrink", s.shrink_in_place, None, item.post_process.shrink_in_place, &p, cx.listener(move |this, _, _, cx| {
+                    .child(switch_row("insp-shrink", s.shrink_in_place, None, item.post_process.shrink_in_place, eff_motion, &p, cx.listener(move |this, _, _, cx| {
                         this.state.update(cx, |st, cx| { st.toggle_post_process(&it_id_shrink, true, false); cx.notify(); });
                     })))
-                    .child(switch_row("insp-verify", s.verify_sha256, None, item.post_process.verify_sha256, &p, cx.listener(move |this, _, _, cx| {
+                    .child(switch_row("insp-verify", s.verify_sha256, None, item.post_process.verify_sha256, eff_motion, &p, cx.listener(move |this, _, _, cx| {
                         this.state.update(cx, |st, cx| { st.toggle_post_process(&it_id_verify, false, true); cx.notify(); });
                     })))
+                    .when(item.status == DownloadStatus::Waiting && item.gid.is_some(), |el| {
+                        let g_top = item.gid.clone().unwrap_or_default();
+                        let g_up = g_top.clone();
+                        let g_dn = g_top;
+                        el.child(
+                            h_flex().gap(px(6.0))
+                                .child(button("btn-q-top", "Top", None, false, &p, cx.listener(move |this, _, _, cx| {
+                                    this.state.read(cx).engine.send(EngineCommand::MoveQueue { gid: g_top.clone(), pos: 0, how: "POS_SET".into() });
+                                })))
+                                .child(button("btn-q-up", "Up", None, false, &p, cx.listener(move |this, _, _, cx| {
+                                    this.state.read(cx).engine.send(EngineCommand::MoveQueue { gid: g_up.clone(), pos: -1, how: "POS_CUR".into() });
+                                })))
+                                .child(button("btn-q-dn", "Down", None, false, &p, cx.listener(move |this, _, _, cx| {
+                                    this.state.read(cx).engine.send(EngineCommand::MoveQueue { gid: g_dn.clone(), pos: 1, how: "POS_CUR".into() });
+                                }))),
+                        )
+                    })
                     .child(
                         h_flex().gap(px(6.0))
                             .child(button("btn-pause-resume", if item.status == DownloadStatus::Paused { s.resume } else { s.pause }, Some(if item.status == DownloadStatus::Paused { IconName::Play } else { IconName::Pause }), false, &p, cx.listener({
@@ -1026,7 +1088,16 @@ impl Render for SlipstreamWindow {
                                 })),
                         ),
                 )
-                .child(h_flex().gap(px(12.0)).child(format!("Material: {active_mat:?}")).child(health_label))
+                .child(
+                    h_flex()
+                        .gap(px(12.0))
+                        .when(cfg.show_fps_overlay, |el| {
+                            el.child(badge(format!("{:.0} FPS", self.fps_ema), p.accent, p.selection))
+                        })
+                        .child(format!("Motion: {}", eff_motion.label()))
+                        .child(format!("Material: {active_mat:?}"))
+                        .child(health_label),
+                )
         });
 
         let list_title = match (category_filter, queue_filter) {
@@ -1126,6 +1197,9 @@ fn queue_row(
     icon: Option<IconName>,
     count: usize,
     active: bool,
+    glass_on: bool,
+    hwnd: isize,
+    anim_on: bool,
     p: &ThemePalette,
     state: Entity<AppState>,
     queue: QueueFilter,
@@ -1135,16 +1209,20 @@ fn queue_row(
     let icon_color = if active { p.accent } else { p.text_tertiary };
     h_flex()
         .id(id)
+        .relative()
         .px(px(8.0))
         .py(px(5.0))
         .gap(px(8.0))
         .rounded(px(6.0))
         .justify_between()
         .cursor_pointer()
-        .bg(if active { p.selection } else { p.sidebar_bg })
-        .hover(move |s| s.bg(if active { p.selection } else { hover }))
+        .bg(if active && !glass_on { p.selection } else { p.sidebar_bg })
+        .hover(move |s| s.bg(if active && !glass_on { p.selection } else { hover }))
         .text_size(px(p.px_scaled(12.5)))
         .text_color(if active { p.text } else { p.text_secondary })
+        .when(active && glass_on, |el| {
+            el.child(glass_lens_probe(hwnd, SLOT_SIDEBAR_LENS, key_u64(id), 6.0, anim_on))
+        })
         .on_click(move |_, _, cx| {
             state.update(cx, |st, cx| {
                 st.queue_filter = queue;
